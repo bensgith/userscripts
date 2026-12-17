@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Following Insights
 // @namespace    https://github.com/bensgith/userscripts
-// @version      0.2.7
+// @version      0.2.9
 // @description  在 X 的 Following 列表里用颜色标出未回关和无蓝V的账号，为互关账号显示首次互关时间、为未回关账号显示首次关注时间，并支持本地 JSON / WebDAV 备份恢复。
 // @author       Benjamin L
 // @match        https://x.com/*
@@ -1679,7 +1679,7 @@
         head.className = 'xfi-summary-head';
         const title = document.createElement('span');
         title.className = 'xfi-summary-title';
-        title.textContent = 'Following 列表标记 · v0.2.7';
+        title.textContent = 'Following 列表标记 · v0.2.9';
         const count = document.createElement('span');
         count.className = 'xfi-summary-count';
         head.appendChild(title);
