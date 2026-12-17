@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X AI Reply
 // @namespace    https://github.com/bensgith/userscripts
-// @version      0.1.3
+// @version      0.1.6
 // @description  Read an X/Twitter tweet with AI, write a reply, and put it into X's reply box.
 // @author       Benjamin L
 // @match        https://x.com/*
@@ -72,7 +72,7 @@
     const SPARKLE = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"></path></svg>';
 
     const BUTTON_STYLE = [
-        ':host { all: initial; display: flex; flex: 0 0 auto; align-items: center; height: 20px; }',
+        ':host { all: initial; display: flex; flex: 0 0 auto; align-items: center; align-self: center; height: 20px; }',
         '*, *::before, *::after { box-sizing: border-box; }',
         '.xai-ai-button { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: 5px; height: 40px; padding: 0 11px; border-radius: 9999px; color: #1d9bf0; font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; white-space: nowrap; cursor: pointer; transition: background-color .15s ease, color .15s ease; -webkit-tap-highlight-color: transparent; }',
         '.xai-ai-button svg { width: 17px; height: 17px; flex: 0 0 auto; }',
@@ -972,7 +972,10 @@
     function createInlineButton(article) {
         const host = document.createElement('span');
         host.setAttribute('data-xai-reply-button', '1');
-        host.style.cssText = 'display:flex;flex:0 0 auto;align-items:center;height:20px;';
+        // On a tweet detail page the main tweet's action group does not center its
+        // children vertically. Set align-self explicitly so the host is centered
+        // in that bar just like it is inside the reply rows.
+        host.style.cssText = 'display:flex;flex:0 0 auto;align-items:center;align-self:center;height:20px;';
         const shadow = host.attachShadow({ mode: 'open' });
         shadow.innerHTML = '<style>' + BUTTON_STYLE + '</style>' +
             '<button type="button" class="xai-ai-button" aria-label="用 AI 为这条推文写评论" title="用 AI 生成评论">' +
@@ -1038,7 +1041,46 @@
     }
 
     function collectComposers() {
-        return Array.from(document.querySelectorAll('[contenteditable="true"], [data-testid^="tweetTextarea_"]'));
+        const candidates = Array.from(document.querySelectorAll('[contenteditable="true"], [data-testid^="tweetTextarea_"]'));
+        const editors = [];
+        candidates.forEach(function(candidate) {
+            // X sometimes puts the test id on a wrapper around the real
+            // contenteditable node. Operating on that wrapper would add the
+            // placeholder/label text to our "is this draft empty?" check and
+            // send focus/paste to the wrong element.
+            const editable = candidate.matches('[contenteditable="true"], textarea, input')
+                ? candidate
+                : candidate.querySelector('[contenteditable="true"], textarea, input') || candidate;
+            if (editors.indexOf(editable) === -1) editors.push(editable);
+        });
+        return editors;
+    }
+
+    const DRAFT_PLACEHOLDER_SELECTOR = '.public-DraftEditorPlaceholder-root, .public-DraftEditorPlaceholder-inner';
+
+    function readEditorText(editor) {
+        if (!editor) return '';
+        if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') return editor.value || '';
+        // Only Draft's data-text leaves contain the real draft. Depending on
+        // the X build, editor.textContent can also include its "Post your
+        // reply" placeholder, which would make an empty composer look filled.
+        const leaves = editor.querySelectorAll('[data-text="true"]');
+        if (leaves.length) {
+            let value = '';
+            for (let i = 0; i < leaves.length; i += 1) {
+                const leaf = leaves[i];
+                if (leaf.closest && leaf.closest(DRAFT_PLACEHOLDER_SELECTOR)) continue;
+                value += leaf.textContent || '';
+            }
+            return value;
+        }
+        try {
+            const copy = editor.cloneNode(true);
+            copy.querySelectorAll(DRAFT_PLACEHOLDER_SELECTOR).forEach(function(node) { node.remove(); });
+            return copy.textContent || '';
+        } catch (e) {
+            return editor.textContent || '';
+        }
     }
 
     function normalizedForCompare(value) {
@@ -1057,7 +1099,7 @@
 
     function editorHasText(editor, text) {
         const want = compactForCompare(text);
-        const got = compactForCompare(editor.textContent || '');
+        const got = compactForCompare(readEditorText(editor));
         if (!want) return false;
         return got === want;
     }
@@ -1095,25 +1137,14 @@
         return null;
     }
 
-    async function waitForComposerSubmit(editor, text, timeout, previousText) {
+    async function waitForComposerSubmit(editor, text, timeout) {
         const deadline = Date.now() + timeout;
         while (Date.now() < deadline) {
             if (!editor.isConnected) break;
             const button = findComposerSubmitButton(editor);
             const hasText = editorHasText(editor, text);
-            if (button && !buttonIsDisabled(button)) {
-                if (hasText) {
-                    return { ready: true, button: button, hasText: true };
-                }
-                // X may alter whitespace or add invisible characters when it
-                // renders the Draft.js blocks. If the composer changed and
-                // Reply became available, Draft accepted the input. Do not
-                // attempt a second insertion merely because the text
-                // comparison did not match exactly.
-                if (previousText !== undefined &&
-                    compactForCompare(editor.textContent || '') !== previousText) {
-                    return { ready: true, button: button, hasText: false };
-                }
+            if (hasText && button && !buttonIsDisabled(button)) {
+                return { ready: true, button: button, hasText: true };
             }
             await sleep(60);
         }
@@ -1123,16 +1154,6 @@
             button: button,
             hasText: editorHasText(editor, text)
         };
-    }
-
-    function selectEditorContents(editor) {
-        const selection = window.getSelection();
-        if (!selection) return false;
-        const range = document.createRange();
-        try { range.selectNodeContents(editor); } catch (e) { return false; }
-        selection.removeAllRanges();
-        selection.addRange(range);
-        return true;
     }
 
     function placeCaretAtEnd(editor) {
@@ -1151,15 +1172,7 @@
         try { editor.focus({ preventScroll: true }); } catch (e) { try { editor.focus(); } catch (e2) { /* ignore */ } }
         try { if (typeof editor.click === 'function') editor.click(); } catch (e) { /* ignore */ }
         try { editor.focus({ preventScroll: true }); } catch (e) { try { editor.focus(); } catch (e2) { /* ignore */ } }
-
-        let selected = false;
-        const active = document.activeElement;
-        if (active && (active === editor || editor.contains(active))) {
-            try {
-                if (typeof document.execCommand === 'function') selected = document.execCommand('selectAll', false, null);
-            } catch (e) { selected = false; }
-        }
-        if (!selected) selectEditorContents(editor);
+        placeCaretAtEnd(editor);
     }
 
     function dispatchComposerPaste(editor, text) {
@@ -1190,41 +1203,68 @@
     }
 
     async function insertIntoComposer(editor, text) {
+        const wanted = compactForCompare(text);
+
+        // Replacing a non-empty Draft.js composer with a synthetic paste is not
+        // reliable: execCommand('selectAll') does not update Draft's internal
+        // selection, so the pasted reply is appended (two copies in the DOM).
+        // Never touch an existing draft: treat an identical draft as success
+        // and otherwise ask the user to clear it manually.
+        async function existingDraftResult() {
+            const existing = compactForCompare(readEditorText(editor));
+            if (!existing) return null;
+            if (existing === wanted) {
+                const sameResult = await waitForComposerSubmit(editor, text, 1200);
+                if (sameResult.ready) placeCaretAtEnd(editor);
+                return Object.assign({ existingDraft: true }, sameResult);
+            }
+            return {
+                ready: false,
+                hasText: true,
+                button: findComposerSubmitButton(editor),
+                existingDraft: true,
+                reason: 'existing-draft'
+            };
+        }
+
+        let result = await existingDraftResult();
+        if (result) return result;
+
         primeComposerEditor(editor);
-        // Let Draft.js observe the new selection before the synthetic paste.
+        // Let Draft.js observe the caret before the synthetic paste.
         await sleep(80);
-        const beforeText = compactForCompare(editor.textContent || '');
+        result = await existingDraftResult();
+        if (result) return result;
 
         // X uses a Draft.js editor. execCommand can change the DOM without
         // updating Draft's EditorState, leaving X's Reply button disabled.
         // A synthetic paste is the path Draft.js accepts without native input.
-        let result = { ready: false, hasText: false, button: null };
+        result = { ready: false, hasText: false, button: null };
         if (dispatchComposerPaste(editor, text)) {
-            result = await waitForComposerSubmit(editor, text, 2200, beforeText);
+            result = await waitForComposerSubmit(editor, text, 2200);
             if (result.ready) {
                 placeCaretAtEnd(editor);
                 return result;
             }
-            // If the text reached Draft but the button is still disabled, X has
-            // not accepted the draft (for example, replies are restricted).
-            // Trying DOM-only insertion again would produce a false success.
-            if (result.hasText) return result;
-            // The paste changed the composer but Reply is still unavailable.
-            // Never try a second insertion in that case: it could duplicate
-            // the text. Report what we see instead.
-            if (compactForCompare(editor.textContent || '') !== beforeText) return result;
+            if (!editor.isConnected) return result;
+            // Any visible text after the paste means Draft received something.
+            // Never try a second insertion in that case: it could duplicate the
+            // text, or hide a mismatch behind an enabled Reply button.
+            if (compactForCompare(readEditorText(editor))) return result;
         }
 
         // Compatibility fallback for browsers where synthetic paste is blocked.
         // Never accept DOM text alone as success: wait for X's submit button.
         primeComposerEditor(editor);
         await sleep(80);
+        result = await existingDraftResult();
+        if (result) return result;
         try {
             if (typeof document.execCommand === 'function') {
                 document.execCommand('insertText', false, text);
             }
         } catch (e) { /* ignore */ }
-        result = await waitForComposerSubmit(editor, text, 2200, beforeText);
+        result = await waitForComposerSubmit(editor, text, 2200);
         if (result.ready) placeCaretAtEnd(editor);
         return result;
     }
@@ -1293,6 +1333,9 @@
 
         const inserted = await insertIntoComposer(editor, text);
         if (!inserted.ready) {
+            if (inserted.reason === 'existing-draft') {
+                return { ok: false, message: '回复框里已有其他草稿，已停止自动填入，避免把内容追加成两份。请先手动清空回复框，再点“填入回复”；你原来的草稿没有被改动。' };
+            }
             if (inserted.hasText && inserted.button) {
                 return { ok: false, message: '文字已放进回复框，但 X 的“回复”按钮仍不可用。请检查字数或回复权限，也可以点“复制”后手动粘贴。' };
             }
