@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X AI Reply
 // @namespace    https://github.com/bensgith/userscripts
-// @version      0.1.1
+// @version      0.1.3
 // @description  Read an X/Twitter tweet with AI, write a reply, and put it into X's reply box.
 // @author       Benjamin L
 // @match        https://x.com/*
@@ -1043,16 +1043,86 @@
 
     function normalizedForCompare(value) {
         return String(value || '')
-            .replace(/[\u200b-\u200d\ufeff]/g, '')
+            .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '')
             .replace(/\s+/g, ' ')
             .trim();
     }
 
+    function compactForCompare(value) {
+        // Draft.js renders each block separately. editor.textContent joins
+        // those blocks without newlines, so an exact whitespace comparison
+        // fails for multi-paragraph replies even though the text is there.
+        return normalizedForCompare(value).replace(/\s+/g, '');
+    }
+
     function editorHasText(editor, text) {
-        const want = normalizedForCompare(text);
-        const got = normalizedForCompare(editor.textContent || '');
+        const want = compactForCompare(text);
+        const got = compactForCompare(editor.textContent || '');
         if (!want) return false;
         return got === want;
+    }
+
+    function buttonIsDisabled(button) {
+        return Boolean(button) && (
+            button.disabled === true ||
+            button.hasAttribute('disabled') ||
+            button.getAttribute('aria-disabled') === 'true'
+        );
+    }
+
+    function findComposerSubmitButton(editor) {
+        const dialog = editor && typeof editor.closest === 'function' ? editor.closest('[role="dialog"]') : null;
+        const scope = dialog || document;
+        const candidates = scope.querySelectorAll('[data-testid="tweetButton"], [data-testid="tweetButtonInline"]');
+        for (let i = 0; i < candidates.length; i += 1) {
+            const button = candidates[i];
+            if (!editor.contains(button) && isVisible(button)) return button;
+        }
+
+        // Keep a locale-friendly fallback for X builds that drop the test ids.
+        // Restrict it to the reply dialog so the sidebar's Post button cannot be
+        // mistaken for the reply submit button.
+        if (dialog) {
+            const buttons = dialog.querySelectorAll('button, [role="button"]');
+            for (let i = 0; i < buttons.length; i += 1) {
+                const button = buttons[i];
+                if (!isVisible(button)) continue;
+                const label = normalizedForCompare(button.textContent || '');
+                const aria = normalizedForCompare(button.getAttribute('aria-label') || '');
+                if (/^(reply|post|回复|回覆)$/i.test(label) || /^(reply|post)$/i.test(aria)) return button;
+            }
+        }
+        return null;
+    }
+
+    async function waitForComposerSubmit(editor, text, timeout, previousText) {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+            if (!editor.isConnected) break;
+            const button = findComposerSubmitButton(editor);
+            const hasText = editorHasText(editor, text);
+            if (button && !buttonIsDisabled(button)) {
+                if (hasText) {
+                    return { ready: true, button: button, hasText: true };
+                }
+                // X may alter whitespace or add invisible characters when it
+                // renders the Draft.js blocks. If the composer changed and
+                // Reply became available, Draft accepted the input. Do not
+                // attempt a second insertion merely because the text
+                // comparison did not match exactly.
+                if (previousText !== undefined &&
+                    compactForCompare(editor.textContent || '') !== previousText) {
+                    return { ready: true, button: button, hasText: false };
+                }
+            }
+            await sleep(60);
+        }
+        const button = findComposerSubmitButton(editor);
+        return {
+            ready: false,
+            button: button,
+            hasText: editorHasText(editor, text)
+        };
     }
 
     function selectEditorContents(editor) {
@@ -1077,54 +1147,86 @@
         } catch (e) { /* ignore */ }
     }
 
-    async function insertIntoComposer(editor, text) {
+    function primeComposerEditor(editor) {
+        try { editor.focus({ preventScroll: true }); } catch (e) { try { editor.focus(); } catch (e2) { /* ignore */ } }
+        try { if (typeof editor.click === 'function') editor.click(); } catch (e) { /* ignore */ }
         try { editor.focus({ preventScroll: true }); } catch (e) { try { editor.focus(); } catch (e2) { /* ignore */ } }
 
-        selectEditorContents(editor);
+        let selected = false;
+        const active = document.activeElement;
+        if (active && (active === editor || editor.contains(active))) {
+            try {
+                if (typeof document.execCommand === 'function') selected = document.execCommand('selectAll', false, null);
+            } catch (e) { selected = false; }
+        }
+        if (!selected) selectEditorContents(editor);
+    }
 
-        let inserted = false;
+    function dispatchComposerPaste(editor, text) {
+        try {
+            if (typeof DataTransfer !== 'function' || typeof ClipboardEvent !== 'function') return false;
+            const transfer = new DataTransfer();
+            transfer.setData('text/plain', text);
+            let paste;
+            try {
+                paste = new ClipboardEvent('paste', {
+                    bubbles: true,
+                    cancelable: true,
+                    clipboardData: transfer
+                });
+            } catch (e) {
+                paste = new Event('paste', { bubbles: true, cancelable: true });
+            }
+            if (!paste.clipboardData || typeof paste.clipboardData.getData !== 'function') {
+                try {
+                    Object.defineProperty(paste, 'clipboardData', { value: transfer });
+                } catch (e) { /* ignore */ }
+            }
+            editor.dispatchEvent(paste);
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    async function insertIntoComposer(editor, text) {
+        primeComposerEditor(editor);
+        // Let Draft.js observe the new selection before the synthetic paste.
+        await sleep(80);
+        const beforeText = compactForCompare(editor.textContent || '');
+
+        // X uses a Draft.js editor. execCommand can change the DOM without
+        // updating Draft's EditorState, leaving X's Reply button disabled.
+        // A synthetic paste is the path Draft.js accepts without native input.
+        let result = { ready: false, hasText: false, button: null };
+        if (dispatchComposerPaste(editor, text)) {
+            result = await waitForComposerSubmit(editor, text, 2200, beforeText);
+            if (result.ready) {
+                placeCaretAtEnd(editor);
+                return result;
+            }
+            // If the text reached Draft but the button is still disabled, X has
+            // not accepted the draft (for example, replies are restricted).
+            // Trying DOM-only insertion again would produce a false success.
+            if (result.hasText) return result;
+            // The paste changed the composer but Reply is still unavailable.
+            // Never try a second insertion in that case: it could duplicate
+            // the text. Report what we see instead.
+            if (compactForCompare(editor.textContent || '') !== beforeText) return result;
+        }
+
+        // Compatibility fallback for browsers where synthetic paste is blocked.
+        // Never accept DOM text alone as success: wait for X's submit button.
+        primeComposerEditor(editor);
+        await sleep(80);
         try {
             if (typeof document.execCommand === 'function') {
-                inserted = document.execCommand('insertText', false, text);
+                document.execCommand('insertText', false, text);
             }
-        } catch (e) { inserted = false; }
-
-        if (!editorHasText(editor, text)) {
-            // Some React editors accept synthetic paste events even when
-            // execCommand is disabled. Draft.js (X) handles this path.
-            try {
-                if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
-                    const transfer = new DataTransfer();
-                    transfer.setData('text/plain', text);
-                    const paste = new ClipboardEvent('paste', {
-                        bubbles: true,
-                        cancelable: true,
-                        clipboardData: transfer
-                    });
-                    editor.dispatchEvent(paste);
-                }
-            } catch (e) { /* ignore */ }
-            await sleep(30);
-        }
-
-        if (!editorHasText(editor, text)) {
-            // Last-resort DOM fallback. It reaches editors that do not handle
-            // execCommand but do listen for input events.
-            try {
-                editor.textContent = text;
-                let inputEvent;
-                try {
-                    inputEvent = new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text });
-                } catch (e) {
-                    inputEvent = new Event('input', { bubbles: true });
-                }
-                editor.dispatchEvent(inputEvent);
-            } catch (e) { /* ignore */ }
-            await sleep(30);
-        }
-
-        placeCaretAtEnd(editor);
-        return editorHasText(editor, text);
+        } catch (e) { /* ignore */ }
+        result = await waitForComposerSubmit(editor, text, 2200, beforeText);
+        if (result.ready) placeCaretAtEnd(editor);
+        return result;
     }
 
     async function putTextInReplyBox(article, text, isCancelled) {
@@ -1189,8 +1291,14 @@
         }
         if (isCancelled && isCancelled()) return { ok: false, aborted: true };
 
-        const ok = await insertIntoComposer(editor, text);
-        if (!ok) {
+        const inserted = await insertIntoComposer(editor, text);
+        if (!inserted.ready) {
+            if (inserted.hasText && inserted.button) {
+                return { ok: false, message: '文字已放进回复框，但 X 的“回复”按钮仍不可用。请检查字数或回复权限，也可以点“复制”后手动粘贴。' };
+            }
+            if (inserted.hasText) {
+                return { ok: false, message: '回复框里已有文字，但没找到 X 的“回复”按钮，无法确认 X 已接收。请查看回复框，或点“复制”后手动粘贴。' };
+            }
             return { ok: false, message: '找到了回复框，但没能自动填入。草稿还在，可以点“复制”后手动粘贴进去。' };
         }
 
