@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Following Insights
 // @namespace    https://github.com/bensgith/userscripts
-// @version      0.2.4
-// @description  在 X 的 Following 列表里用颜色标出未回关和无蓝V的账号，在互关账号的「Follows you」后显示蓝色首次记录时间，并支持本地 JSON / WebDAV 备份恢复。
+// @version      0.2.7
+// @description  在 X 的 Following 列表里用颜色标出未回关和无蓝V的账号，为互关账号显示首次互关时间、为未回关账号显示首次关注时间，并支持本地 JSON / WebDAV 备份恢复。
 // @author       Benjamin L
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -21,10 +21,11 @@
     'use strict';
 
     const STORAGE_KEY = 'xFollowingInsights.firstSeen.v1';
+    const FOLLOW_STORAGE_KEY = 'xFollowingInsights.firstFollowed.v1';
     const SUMMARY_STORAGE_KEY = 'xFollowingInsights.markedAccounts.v1';
     const DAV_CONFIG_KEY = 'xFollowingInsights.webdav.v1';
     const BACKUP_APP = 'x-following-insights';
-    const BACKUP_SCHEMA = 2;
+    const BACKUP_SCHEMA = 3;
     const DAV_FILENAME = 'x-following-insights-backup.json';
     const DAY = 24 * 60 * 60 * 1000;
     const ROUTE_POLL_MS = 1000;
@@ -104,6 +105,21 @@
             transform: translateY(-50%);
             margin: 0 0 0 5px !important;
             white-space: nowrap;
+        }
+        /* 未回关账号没有 Follows you 徽标可作锚点，直接用账号 ID 作锚点，
+           让时间像互关徽标后面的时间一样贴在同一行右侧、垂直居中。 */
+        .xfi-handle-anchor {
+            display: inline-block !important;
+            position: relative !important;
+            overflow: visible !important;
+            max-width: none !important;
+            flex-shrink: 0 !important;
+            align-self: flex-start !important;
+        }
+        /* 旧版插在 User-Name 后面的兜底排版；仅在找不到账号 ID 锚点时使用。 */
+        .xfi-meta-after-name {
+            align-self: center;
+            margin: 0 0 0 10px;
         }
         .xfi-indicator-anchor {
             position: relative !important;
@@ -308,6 +324,7 @@
         summaryScope: '',
         summarySaveTimer: null,
         records: loadRecords(),
+        followRecords: loadFollowRecords(),
         lastPath: location.pathname,
         lastDay: new Date().toDateString(),
         scanTimer: null,
@@ -368,6 +385,14 @@
 
     function saveRecords(records) {
         storageSet(STORAGE_KEY, records);
+    }
+
+    function loadFollowRecords() {
+        return sanitizeRecordMap(storageGet(FOLLOW_STORAGE_KEY, {}));
+    }
+
+    function saveFollowRecords(records) {
+        storageSet(FOLLOW_STORAGE_KEY, records);
     }
 
     function sanitizeSummaryBucket(raw) {
@@ -490,11 +515,12 @@
         return sanitizeSummaryScopes(storageGet(SUMMARY_STORAGE_KEY, {}));
     }
 
-    function backupDataLabel(recordCount, markedCount) {
+    function backupDataLabel(recordCount, followCount, markedCount) {
         const parts = [];
         if (recordCount) parts.push(recordCount + ' 条首次互关时间');
+        if (followCount) parts.push(followCount + ' 条首次关注时间');
         if (markedCount) parts.push(markedCount + ' 个已标记账号');
-        return parts.length ? parts.join('、') : '0 条首次互关时间、0 个已标记账号';
+        return parts.length ? parts.join('、') : '0 条首次互关时间、0 条首次关注时间、0 个已标记账号';
     }
 
     function buildBackupObject() {
@@ -505,6 +531,8 @@
             exportedAt: new Date().toISOString(),
             recordCount: Object.keys(state.records).length,
             records: state.records,
+            followRecordCount: Object.keys(state.followRecords).length,
+            followRecords: state.followRecords,
             markedAccountCount: countMarkedAccounts(markedAccounts),
             markedAccounts: markedAccounts
         };
@@ -525,37 +553,41 @@
             throw new Error('备份文件格式不正确');
         }
         let recordSource;
+        let followSource;
         let markedSource;
         if (data.app === BACKUP_APP) {
             if (data.schema !== undefined && Number(data.schema) > BACKUP_SCHEMA) {
                 throw new Error('这个备份来自更新版本的脚本，请先更新脚本再导入');
             }
             recordSource = data.records;
+            followSource = data.followRecords;
             markedSource = data.markedAccounts;
         } else if (data.app !== undefined || data.schema !== undefined
             || data.exportedAt !== undefined || data.records !== undefined
+            || data.followRecords !== undefined
             || data.markedAccounts !== undefined) {
             throw new Error('这不是 X Following Insights 的备份文件');
         } else {
             recordSource = data;
         }
         const records = sanitizeRecordMap(recordSource);
+        const followRecords = sanitizeRecordMap(followSource);
         const markedAccounts = sanitizeSummaryScopes(markedSource);
-        if (!Object.keys(records).length && !Object.keys(markedAccounts).length) {
-            throw new Error('备份里没有可导入的首次互关时间或已标记账号记录');
+        if (!Object.keys(records).length && !Object.keys(followRecords).length && !Object.keys(markedAccounts).length) {
+            throw new Error('备份里没有可导入的首次互关时间、首次关注时间或已标记账号记录');
         }
-        return { records: records, markedAccounts: markedAccounts };
+        return { records: records, followRecords: followRecords, markedAccounts: markedAccounts };
     }
 
-    function mergeBackupRecords(importedRecords) {
+    function mergeRecordMap(target, importedRecords) {
         const stats = { total: 0, added: 0, earlier: 0, unchanged: 0 };
         Object.keys(importedRecords).forEach(function (key) {
             stats.total++;
-            if (!Object.prototype.hasOwnProperty.call(state.records, key)) {
-                state.records[key] = importedRecords[key];
+            if (!Object.prototype.hasOwnProperty.call(target, key)) {
+                target[key] = importedRecords[key];
                 stats.added++;
-            } else if (importedRecords[key] < state.records[key]) {
-                state.records[key] = importedRecords[key];
+            } else if (importedRecords[key] < target[key]) {
+                target[key] = importedRecords[key];
                 stats.earlier++;
             } else {
                 stats.unchanged++;
@@ -615,6 +647,7 @@
         if (!count) return;
         const markedCount = countMarkedAccounts(collectMarkedAccountsForBackup());
         count.textContent = '当前本地：首次互关时间 ' + Object.keys(state.records).length
+            + ' 条 · 首次关注时间 ' + Object.keys(state.followRecords).length
             + ' 条 · 已标记账号 ' + markedCount + ' 个（所有 X 账号）';
     }
 
@@ -633,7 +666,11 @@
                 try { URL.revokeObjectURL(objectUrl); } catch (error) {}
             }, 1000);
             const markedCount = countMarkedAccounts(collectMarkedAccountsForBackup());
-            setBackupStatus('已导出 ' + backupDataLabel(Object.keys(state.records).length, markedCount) + '到本地 JSON。', 'ok');
+            setBackupStatus('已导出 ' + backupDataLabel(
+                Object.keys(state.records).length,
+                Object.keys(state.followRecords).length,
+                markedCount
+            ) + '到本地 JSON。', 'ok');
         } catch (error) {
             setBackupStatus('导出失败：' + String((error && error.message) || error), 'error');
         }
@@ -648,28 +685,36 @@
             return false;
         }
         const records = parsed.records;
+        const followRecords = parsed.followRecords;
         const markedScopes = parsed.markedAccounts;
         const source = sourceLabel || '备份文件';
         const count = Object.keys(records).length;
+        const followCount = Object.keys(followRecords).length;
         const markedCount = countMarkedAccounts(markedScopes);
         const confirmed = pageWindow.confirm(
-            '将从' + source + '合并 ' + backupDataLabel(count, markedCount) + '。\n'
-            + '首次互关时间：同一账号两边都有记录时，保留更早的时间。\n'
+            '将从' + source + '合并 ' + backupDataLabel(count, followCount, markedCount) + '。\n'
+            + '首次互关时间、首次关注时间：同一账号两边都有记录时，保留更早的时间。\n'
             + '已标记账号：本地已有的账号保留本地状态，只补充本地没有的账号。\n继续导入吗？'
         );
         if (!confirmed) {
             setBackupStatus('已取消导入。', '');
             return false;
         }
-        const stats = mergeBackupRecords(records);
+        const stats = mergeRecordMap(state.records, records);
+        const followStats = mergeRecordMap(state.followRecords, followRecords);
         const markedStats = mergeSummaryAccounts(markedScopes);
         saveRecords(state.records);
+        saveFollowRecords(state.followRecords);
         updateBackupDialogCount();
         scheduleScan(0);
         const messageParts = [];
         if (stats.total) {
             messageParts.push('首次互关时间新增 ' + stats.added + ' 条，更新为更早记录 '
                 + stats.earlier + ' 条，未变 ' + stats.unchanged + ' 条');
+        }
+        if (followStats.total) {
+            messageParts.push('首次关注时间新增 ' + followStats.added + ' 条，更新为更早记录 '
+                + followStats.earlier + ' 条，未变 ' + followStats.unchanged + ' 条');
         }
         if (markedStats.total) {
             messageParts.push('已标记账号新增 ' + markedStats.added + ' 个，本地已有 '
@@ -793,12 +838,13 @@
             return;
         }
         const count = Object.keys(state.records).length;
+        const followCount = Object.keys(state.followRecords).length;
         const markedCount = countMarkedAccounts(collectMarkedAccountsForBackup());
-        if (!count && !markedCount) {
-            setBackupStatus('当前没有可备份的首次互关时间或已标记账号数据。', 'error');
+        if (!count && !followCount && !markedCount) {
+            setBackupStatus('当前没有可备份的首次互关时间、首次关注时间或已标记账号数据。', 'error');
             return;
         }
-        const dataLabel = backupDataLabel(count, markedCount);
+        const dataLabel = backupDataLabel(count, followCount, markedCount);
         if (!pageWindow.confirm('将把当前 ' + dataLabel + '上传到：\n' + url
             + '\n如果已有同名文件会被覆盖，继续吗？')) return;
         setBackupStatus('正在上传到 WebDAV…', 'busy');
@@ -851,7 +897,7 @@
                 </div>
                 <div class="xfi-backup-section">
                     <h3>本地文件</h3>
-                    <p class="xfi-backup-desc">导出为 JSON 文件，或从 JSON 文件合并恢复。内容包含首次互关时间和已标记账号统计（所有 X 账号），不包含 X 登录信息或 WebDAV 密码。</p>
+                    <p class="xfi-backup-desc">导出为 JSON 文件，或从 JSON 文件合并恢复。内容包含首次互关时间、首次关注时间和已标记账号统计（所有 X 账号），不包含 X 登录信息或 WebDAV 密码。</p>
                     <div class="xfi-backup-row">
                         <button type="button" class="xfi-backup-btn xfi-backup-btn-primary" data-action="export">导出本地 JSON</button>
                         <button type="button" class="xfi-backup-btn" data-action="import">导入本地 JSON</button>
@@ -1011,19 +1057,27 @@
         return getViewerScope() + '|' + userId;
     }
 
-    function getRecordState(user, handle) {
+    function getStoredState(records, user, handle) {
         const idKey = user && user.id ? recordKey(user.id) : '';
         const handleKey = handle ? recordKey('h:' + handle.toLowerCase()) : '';
         let timestamp;
-        if (idKey && typeof state.records[idKey] === 'number' && isFinite(state.records[idKey])) {
-            timestamp = state.records[idKey];
+        if (idKey && typeof records[idKey] === 'number' && isFinite(records[idKey])) {
+            timestamp = records[idKey];
         }
-        if (handleKey && typeof state.records[handleKey] === 'number' && isFinite(state.records[handleKey])) {
-            if (timestamp === undefined || state.records[handleKey] < timestamp) {
-                timestamp = state.records[handleKey];
+        if (handleKey && typeof records[handleKey] === 'number' && isFinite(records[handleKey])) {
+            if (timestamp === undefined || records[handleKey] < timestamp) {
+                timestamp = records[handleKey];
             }
         }
         return { idKey: idKey, handleKey: handleKey, timestamp: timestamp };
+    }
+
+    function getRecordState(user, handle) {
+        return getStoredState(state.records, user, handle);
+    }
+
+    function getFollowRecordState(user, handle) {
+        return getStoredState(state.followRecords, user, handle);
     }
 
     // X virtualizes the Following list: only a small window of rows exists in
@@ -1078,42 +1132,37 @@
     // Older records were keyed by numeric id only, while a row rendered before its
     // GraphQL user object is available can only be identified by handle. Keep both
     // forms readable and normalize them to the best key we currently have.
-    function rememberFirstSeen(user, handle) {
-        const found = getRecordState(user, handle);
+    function rememberTimestamp(records, persist, user, handle, fallbackAt) {
+        const found = getStoredState(records, user, handle);
         const canonicalKey = found.idKey || found.handleKey;
         if (!canonicalKey) return undefined;
-        const recordAt = found.timestamp === undefined ? Date.now() : found.timestamp;
+        const recordAt = found.timestamp !== undefined
+            ? found.timestamp
+            : (typeof fallbackAt === 'number' && isFinite(fallbackAt) ? fallbackAt : Date.now());
         let changed = false;
-        if (state.records[canonicalKey] !== recordAt) {
-            state.records[canonicalKey] = recordAt;
+        if (records[canonicalKey] !== recordAt) {
+            records[canonicalKey] = recordAt;
             changed = true;
         }
         if (found.handleKey && found.handleKey !== canonicalKey
-            && Object.prototype.hasOwnProperty.call(state.records, found.handleKey)) {
-            delete state.records[found.handleKey];
+            && Object.prototype.hasOwnProperty.call(records, found.handleKey)) {
+            delete records[found.handleKey];
             changed = true;
         }
-        if (changed) saveRecords(state.records);
+        if (changed) persist(records);
         return recordAt;
     }
 
-    function forgetFirstSeen(userId, handle) {
-        let changed = false;
-        if (userId) {
-            const idKey = recordKey(userId);
-            if (Object.prototype.hasOwnProperty.call(state.records, idKey)) {
-                delete state.records[idKey];
-                changed = true;
-            }
-        }
-        if (handle) {
-            const handleKey = recordKey('h:' + handle.toLowerCase());
-            if (Object.prototype.hasOwnProperty.call(state.records, handleKey)) {
-                delete state.records[handleKey];
-                changed = true;
-            }
-        }
-        if (changed) saveRecords(state.records);
+    // First time the script observed that we follow this account and it follows
+    // us back ("首次互关"): this is the record older versions already stored.
+    function rememberFirstSeen(user, handle, fallbackAt) {
+        return rememberTimestamp(state.records, saveRecords, user, handle, fallbackAt);
+    }
+
+    // First time the script saw this account on our own Following list
+    // ("首次关注"), used for accounts that have not followed us back.
+    function rememberFirstFollowed(user, handle, fallbackAt) {
+        return rememberTimestamp(state.followRecords, saveFollowRecords, user, handle, fallbackAt);
     }
 
     function operationNameFromUrl(rawUrl) {
@@ -1221,9 +1270,13 @@
                 // Do not let a stale or unusual `following` flag suppress the
                 // timestamp: the row is already on the list of accounts we follow.
                 if (merged.followedBy === true) {
-                    rememberFirstSeen(merged, merged.handle);
+                    const mutualAt = rememberFirstSeen(merged, merged.handle);
+                    // A mutual account is also someone we follow. If no earlier
+                    // "首次关注" record exists, the first mutual time is the
+                    // earliest follow time we can prove, so seed it with that.
+                    if (mutualAt !== undefined) rememberFirstFollowed(merged, merged.handle, mutualAt);
                 } else if (merged.followedBy === false) {
-                    forgetFirstSeen(merged.id, merged.handle);
+                    rememberFirstFollowed(merged, merged.handle);
                 }
                 mirrorUserToSummary(merged);
             }
@@ -1378,6 +1431,55 @@
         return textMatch || firstMatch;
     }
 
+    function ownTextWithoutMeta(el) {
+        let text = '';
+        for (let i = 0; i < el.childNodes.length; i++) {
+            const child = el.childNodes[i];
+            if (child.nodeType === 3) {
+                text += child.nodeValue || '';
+            } else if (child.nodeType === 1 && !child.classList.contains('xfi-meta')) {
+                text += ownTextWithoutMeta(child);
+            }
+        }
+        return text;
+    }
+
+    function findHandleAnchor(row, handle) {
+        const wanted = '@' + String(handle || '').replace(/^@/, '').toLowerCase();
+        if (wanted === '@') return null;
+        const name = row.querySelector('[data-testid="User-Name"]') || row;
+        let match = null;
+        let matchLength = Infinity;
+        // Prefer the @handle link itself. It is the box that X sizes to the
+        // handle text and may set overflow:hidden on; the anchor class below
+        // lifts that clipping so the absolutely positioned time can extend
+        // past the link. A span inside the link would still be clipped by it.
+        const anchors = name.querySelectorAll('a[href]');
+        for (let i = 0; i < anchors.length; i++) {
+            const el = anchors[i];
+            const text = ownTextWithoutMeta(el).replace(/\s+/g, ' ').trim().toLowerCase();
+            if (text === wanted) {
+                match = el;
+                break;
+            }
+        }
+        if (match) return match;
+
+        const candidates = name.querySelectorAll('*');
+        for (let i = 0; i < candidates.length; i++) {
+            const el = candidates[i];
+            if (el.closest('.xfi-meta') || el.closest('[data-testid="userFollowIndicator"]')) continue;
+            const text = ownTextWithoutMeta(el).replace(/\s+/g, ' ').trim().toLowerCase();
+            // The deepest element containing the @handle (and the least extra
+            // text) is the handle itself, not the two-line User-Name column.
+            if (text.indexOf(wanted) !== -1 && text.length <= matchLength) {
+                match = el;
+                matchLength = text.length;
+            }
+        }
+        return match;
+    }
+
     function readDomFacts(row) {
         const indicator = row.querySelector('[data-testid="userFollowIndicator"]');
         let followedBy;
@@ -1413,16 +1515,21 @@
         return pill;
     }
 
+    function describeElapsed(timestamp) {
+        const days = Math.floor(Math.max(0, Date.now() - timestamp) / DAY);
+        return days < 1 ? '不足 1 天' : '已记录 ' + days + ' 天';
+    }
+
     function fillMeta(meta, view) {
         meta.textContent = '';
         const pills = [];
 
         if (view.followedBy === true && view.recordAt) {
-            const elapsed = Math.max(0, Date.now() - view.recordAt);
-            const days = Math.floor(elapsed / DAY);
-            const duration = days < 1 ? '不足 1 天' : '已记录 ' + days + ' 天';
-            const label = '首次记录 ' + formatDate(view.recordAt) + ' · ' + duration;
+            const label = '首次互关 ' + formatDate(view.recordAt) + ' · ' + describeElapsed(view.recordAt);
             pills.push(makePill(label, 'xfi-pill-time', 'X 不提供真实的关注开始时间；这是脚本第一次发现你们互相关注的时间。'));
+        } else if (view.followedBy === false && view.followAt) {
+            const label = '首次关注 ' + formatDate(view.followAt) + ' · ' + describeElapsed(view.followAt);
+            pills.push(makePill(label, 'xfi-pill-time', 'X 不提供真实的关注开始时间；这是脚本第一次发现你关注了 TA 的时间。'));
         }
 
         pills.forEach(function (pill) { meta.appendChild(pill); });
@@ -1433,9 +1540,10 @@
         meta.dataset.xfiFollowedBy = view.followedBy === undefined ? '' : String(view.followedBy);
         meta.dataset.xfiBlue = view.isBlue === undefined ? '' : String(view.isBlue);
         meta.dataset.xfiRecordAt = view.recordAt ? String(view.recordAt) : '';
+        meta.dataset.xfiFollowAt = view.followAt ? String(view.followAt) : '';
     }
 
-    function insertMeta(row, meta, handle) {
+    function placeMetaBesideAnchor(row, meta, handle) {
         const indicator = row.querySelector('[data-testid="userFollowIndicator"]');
         if (indicator && row.contains(indicator) && indicator.parentNode) {
             // X lays out the badge's surroundings differently on different
@@ -1443,14 +1551,35 @@
             // blue time inside the badge and positioning it just past the
             // badge's right edge keeps it on the same line as "Follows you".
             indicator.classList.add('xfi-indicator-anchor');
-            indicator.appendChild(meta);
+            if (meta.parentNode !== indicator) indicator.appendChild(meta);
             meta.classList.add('xfi-meta-inline');
-            return;
+            meta.classList.remove('xfi-meta-after-name', 'xfi-meta-fallback');
+            return true;
         }
+
+        const handleAnchor = findHandleAnchor(row, handle);
+        if (handleAnchor) {
+            // X 用 flex 排版这一行，把时间作为 User-Name 的兄弟节点会被挤到
+            // @handle 后面且基线错位。改成把时间挂在 @handle 元素内，并复用
+            // 互关徽标后方已验证有效的绝对定位：right edge + 垂直居中。
+            handleAnchor.classList.add('xfi-handle-anchor');
+            if (meta.parentNode !== handleAnchor) handleAnchor.appendChild(meta);
+            meta.classList.add('xfi-meta-inline');
+            meta.classList.remove('xfi-meta-after-name', 'xfi-meta-fallback');
+            return true;
+        }
+
+        meta.classList.remove('xfi-meta-inline');
+        return false;
+    }
+
+    function insertMeta(row, meta, handle) {
+        if (placeMetaBesideAnchor(row, meta, handle)) return;
 
         const name = row.querySelector('[data-testid="User-Name"]');
         if (name && row.contains(name) && name.parentNode) {
             name.parentNode.insertBefore(meta, name.nextSibling);
+            meta.classList.add('xfi-meta-after-name');
             return;
         }
 
@@ -1502,21 +1631,16 @@
 
         let meta = oldMeta;
         if (!meta) {
-            meta = document.createElement('div');
+            meta = document.createElement('span');
             meta.className = 'xfi-meta';
             insertMeta(row, meta, handle);
         } else {
-            // A timestamp placed after User-Name in an earlier scan must move
-            // after the Follows you badge once that badge is present. This also
-            // covers badge nodes that X fills in after the first scan.
-            const indicator = row.querySelector('[data-testid="userFollowIndicator"]');
-            if (indicator && row.contains(indicator) && indicator.parentNode) {
-                indicator.classList.add('xfi-indicator-anchor');
-                if (meta.parentNode !== indicator) indicator.appendChild(meta);
-                meta.classList.add('xfi-meta-inline');
-            } else {
-                meta.classList.remove('xfi-meta-inline');
-            }
+            // A timestamp placed after User-Name by an earlier scan (or by an
+            // older version of this script) must move to the same anchor as a
+            // freshly inserted one: the Follows you badge for mutual accounts,
+            // otherwise the @handle itself. This also covers badge nodes that X
+            // fills in after the first scan.
+            placeMetaBesideAnchor(row, meta, handle);
         }
         meta.dataset.xfiHandle = handle.toLowerCase();
 
@@ -1527,11 +1651,20 @@
         // The row itself is on our Following page, so a mutual signal is enough
         // to record it. Requiring an API `following` flag here could hide the
         // timestamp when the flag is missing or contradicts the DOM/API mutual.
-        const recordAt = followedBy === true ? rememberFirstSeen(user, handle) : undefined;
+        // Rows without that signal are accounts we follow that have not followed
+        // back yet, so they get their own "首次关注" timestamp instead.
+        let recordAt;
+        let followAt;
+        if (followedBy === true) {
+            recordAt = rememberFirstSeen(user, handle);
+            followAt = rememberFirstFollowed(user, handle, recordAt);
+        } else if (followedBy === false) {
+            followAt = rememberFirstFollowed(user, handle);
+        }
         rememberSummaryAccount(handle, followedBy, isBlue, user ? user.id : '');
-        const signature = [user ? user.id : '', followedBy, isBlue, recordAt || '', new Date().toDateString()].join('|');
+        const signature = [user ? user.id : '', followedBy, isBlue, recordAt || '', followAt || '', new Date().toDateString()].join('|');
         if (meta.dataset.xfiSignature !== signature) {
-            fillMeta(meta, { followedBy: followedBy, isBlue: isBlue, recordAt: recordAt });
+            fillMeta(meta, { followedBy: followedBy, isBlue: isBlue, recordAt: recordAt, followAt: followAt });
             meta.dataset.xfiSignature = signature;
             meta.dataset.xfiUid = user ? user.id : '';
         }
@@ -1546,7 +1679,7 @@
         head.className = 'xfi-summary-head';
         const title = document.createElement('span');
         title.className = 'xfi-summary-title';
-        title.textContent = 'Following 列表标记 · v0.2.4';
+        title.textContent = 'Following 列表标记 · v0.2.7';
         const count = document.createElement('span');
         count.className = 'xfi-summary-count';
         head.appendChild(title);
@@ -1554,7 +1687,7 @@
 
         const note = document.createElement('div');
         note.className = 'xfi-summary-note';
-        note.textContent = '数字按账号去重，并保存在当前浏览器；刷新或重新打开后仍会保留，新看到的账号会继续累计。互关时长从脚本首次发现互关时开始记录，不是 X 的真实关注时间。若列表没有出现高亮，请刷新页面重新读取。';
+        note.textContent = '数字按账号去重，并保存在当前浏览器；刷新或重新打开后仍会保留，新看到的账号会继续累计。互关账号显示首次互关时间，未回关账号显示首次关注时间；时长从脚本首次发现时开始记录，不是 X 的真实关注时间。若列表没有出现高亮，请刷新页面重新读取。';
 
         summary.appendChild(head);
         summary.appendChild(note);
@@ -1603,12 +1736,15 @@
         const count = summary.querySelector('.xfi-summary-count');
         state.summaryAccounts.forEach(function (item, handle) {
             total++;
+            const idUser = item.userId ? { id: item.userId } : null;
             if (item.followedBy === true) {
                 mutual++;
-                const record = getRecordState(item.userId ? { id: item.userId } : null, handle);
+                const record = getRecordState(idUser, handle);
                 if (record.timestamp !== undefined) timed++;
             } else if (item.followedBy === false) {
                 nonMutual++;
+                const followRecord = getFollowRecordState(idUser, handle);
+                if (followRecord.timestamp !== undefined) timed++;
             }
             if (item.isBlue === false) noBlue++;
         });
@@ -1732,12 +1868,14 @@
                 scheduleScan(0);
                 pageWindow.alert('已清除已标记账号统计。当前列表会重新累计。');
             });
-            GM_registerMenuCommand('X Following Insights：清除首次互关时间记录', function () {
-                if (!pageWindow.confirm('确定清除全部已记录的首次互关时间吗？刷新 Following 页面后会从当前时间重新记录。')) return;
+            GM_registerMenuCommand('X Following Insights：清除首次互关 / 首次关注时间记录', function () {
+                if (!pageWindow.confirm('确定清除全部已记录的首次互关 / 首次关注时间吗？刷新 Following 页面后会从当前时间重新记录。')) return;
                 saveRecords({});
                 state.records = {};
+                saveFollowRecords({});
+                state.followRecords = {};
                 document.querySelectorAll('.xfi-meta').forEach(function (node) { node.remove(); });
-                pageWindow.alert('已清除首次互关时间记录。当前列表中的互关账号会从此刻重新记录。');
+                pageWindow.alert('已清除首次互关 / 首次关注时间记录。当前列表中的账号会从此刻重新记录。');
                 scheduleScan(0);
             });
         } catch (e) {}
