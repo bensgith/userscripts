@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X AI Reply
 // @namespace    https://github.com/bensgith/userscripts
-// @version      0.1.6
+// @version      0.1.7
 // @description  Read an X/Twitter tweet with AI, write a reply, and put it into X's reply box.
 // @author       Benjamin L
 // @match        https://x.com/*
@@ -985,7 +985,11 @@
         button.addEventListener('click', function(event) {
             event.preventDefault();
             event.stopPropagation();
-            handleAiClick(article);
+            // On an Article page multiple nested <article> elements can share
+            // the same action bar. Resolve the article again on click so the
+            // button always reads the tweet closest to where it is displayed.
+            const currentArticle = host.closest('article') || article;
+            handleAiClick(currentArticle);
         });
         ['pointerdown', 'mousedown', 'mouseup', 'touchstart'].forEach(function(type) {
             button.addEventListener(type, function(event) { event.stopPropagation(); });
@@ -997,17 +1001,32 @@
         const reply = findReplyButton(article);
         if (!reply) return;
 
+        const group = reply.closest('[role="group"]');
+        const container = group || reply.parentElement;
+        if (!container) return;
+
         let host = inlineButtons.get(article);
-        if (host && host.isConnected && article.contains(host)) return;
+        if (host && host.isConnected && container.contains(host)) return;
+
+        // Nested <article> elements (for example on an X Article page) can
+        // share one action bar. Reuse the button already placed in that bar
+        // instead of appending a second one for each matching article.
+        const existingHost = Array.from(container.children).find(function(child) {
+            return child.hasAttribute('data-xai-reply-button');
+        });
+        if (existingHost) {
+            inlineButtons.set(article, existingHost);
+            return;
+        }
+
         if (!host) {
             host = createInlineButton(article);
             inlineButtons.set(article, host);
         }
 
-        const group = reply.closest('[role="group"]');
         if (group) {
             group.appendChild(host);
-        } else if (reply.parentElement) {
+        } else {
             reply.parentElement.insertBefore(host, reply.nextSibling);
         }
     }
