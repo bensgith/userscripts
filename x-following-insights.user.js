@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Following Insights
 // @namespace    https://github.com/bensgith/userscripts
-// @version      0.2.9
-// @description  在 X 的 Following 列表里用颜色标出未回关和无蓝V的账号，为互关账号显示首次互关时间、为未回关账号显示首次关注时间，并支持本地 JSON / WebDAV 备份恢复。
+// @version      0.3.0
+// @description  在 X 的 Following 列表里用颜色标出未回关和无蓝V的账号，显示首次互关 / 首次关注时间与过去 24 小时取关人数，并支持本地 JSON / WebDAV 备份恢复。
 // @author       Benjamin L
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -22,10 +22,11 @@
 
     const STORAGE_KEY = 'xFollowingInsights.firstSeen.v1';
     const FOLLOW_STORAGE_KEY = 'xFollowingInsights.firstFollowed.v1';
+    const UNFOLLOW_STORAGE_KEY = 'xFollowingInsights.unfollowed.v1';
     const SUMMARY_STORAGE_KEY = 'xFollowingInsights.markedAccounts.v1';
     const DAV_CONFIG_KEY = 'xFollowingInsights.webdav.v1';
     const BACKUP_APP = 'x-following-insights';
-    const BACKUP_SCHEMA = 3;
+    const BACKUP_SCHEMA = 4;
     const DAV_FILENAME = 'x-following-insights-backup.json';
     const DAY = 24 * 60 * 60 * 1000;
     const ROUTE_POLL_MS = 1000;
@@ -71,6 +72,15 @@
         .xfi-summary-count {
             opacity: 0.86;
             font-size: 12px;
+        }
+        .xfi-summary-unfollows {
+            margin-top: 7px;
+            color: #1d9bf0;
+            font-size: 13px;
+            font-weight: 600;
+        }
+        .xfi-summary-unfollows.xfi-summary-unfollows-active {
+            color: #f4212e;
         }
         .xfi-summary-note {
             margin-top: 8px;
@@ -325,6 +335,7 @@
         summarySaveTimer: null,
         records: loadRecords(),
         followRecords: loadFollowRecords(),
+        unfollowRecords: loadUnfollowRecords(),
         lastPath: location.pathname,
         lastDay: new Date().toDateString(),
         scanTimer: null,
@@ -393,6 +404,14 @@
 
     function saveFollowRecords(records) {
         storageSet(FOLLOW_STORAGE_KEY, records);
+    }
+
+    function loadUnfollowRecords() {
+        return sanitizeRecordMap(storageGet(UNFOLLOW_STORAGE_KEY, {}));
+    }
+
+    function saveUnfollowRecords(records) {
+        storageSet(UNFOLLOW_STORAGE_KEY, records);
     }
 
     function sanitizeSummaryBucket(raw) {
@@ -515,12 +534,13 @@
         return sanitizeSummaryScopes(storageGet(SUMMARY_STORAGE_KEY, {}));
     }
 
-    function backupDataLabel(recordCount, followCount, markedCount) {
+    function backupDataLabel(recordCount, followCount, markedCount, unfollowCount) {
         const parts = [];
         if (recordCount) parts.push(recordCount + ' 条首次互关时间');
         if (followCount) parts.push(followCount + ' 条首次关注时间');
         if (markedCount) parts.push(markedCount + ' 个已标记账号');
-        return parts.length ? parts.join('、') : '0 条首次互关时间、0 条首次关注时间、0 个已标记账号';
+        if (unfollowCount) parts.push(unfollowCount + ' 条取关记录');
+        return parts.length ? parts.join('、') : '0 条首次互关时间、0 条首次关注时间、0 个已标记账号、0 条取关记录';
     }
 
     function buildBackupObject() {
@@ -534,7 +554,9 @@
             followRecordCount: Object.keys(state.followRecords).length,
             followRecords: state.followRecords,
             markedAccountCount: countMarkedAccounts(markedAccounts),
-            markedAccounts: markedAccounts
+            markedAccounts: markedAccounts,
+            unfollowRecordCount: Object.keys(state.unfollowRecords).length,
+            unfollowRecords: state.unfollowRecords
         };
     }
 
@@ -555,6 +577,7 @@
         let recordSource;
         let followSource;
         let markedSource;
+        let unfollowSource;
         if (data.app === BACKUP_APP) {
             if (data.schema !== undefined && Number(data.schema) > BACKUP_SCHEMA) {
                 throw new Error('这个备份来自更新版本的脚本，请先更新脚本再导入');
@@ -562,10 +585,12 @@
             recordSource = data.records;
             followSource = data.followRecords;
             markedSource = data.markedAccounts;
+            unfollowSource = data.unfollowRecords;
         } else if (data.app !== undefined || data.schema !== undefined
             || data.exportedAt !== undefined || data.records !== undefined
             || data.followRecords !== undefined
-            || data.markedAccounts !== undefined) {
+            || data.markedAccounts !== undefined
+            || data.unfollowRecords !== undefined) {
             throw new Error('这不是 X Following Insights 的备份文件');
         } else {
             recordSource = data;
@@ -573,10 +598,17 @@
         const records = sanitizeRecordMap(recordSource);
         const followRecords = sanitizeRecordMap(followSource);
         const markedAccounts = sanitizeSummaryScopes(markedSource);
-        if (!Object.keys(records).length && !Object.keys(followRecords).length && !Object.keys(markedAccounts).length) {
-            throw new Error('备份里没有可导入的首次互关时间、首次关注时间或已标记账号记录');
+        const unfollowRecords = sanitizeRecordMap(unfollowSource);
+        if (!Object.keys(records).length && !Object.keys(followRecords).length
+            && !Object.keys(markedAccounts).length && !Object.keys(unfollowRecords).length) {
+            throw new Error('备份里没有可导入的首次互关时间、首次关注时间、已标记账号或取关记录');
         }
-        return { records: records, followRecords: followRecords, markedAccounts: markedAccounts };
+        return {
+            records: records,
+            followRecords: followRecords,
+            markedAccounts: markedAccounts,
+            unfollowRecords: unfollowRecords
+        };
     }
 
     function mergeRecordMap(target, importedRecords) {
@@ -589,6 +621,24 @@
             } else if (importedRecords[key] < target[key]) {
                 target[key] = importedRecords[key];
                 stats.earlier++;
+            } else {
+                stats.unchanged++;
+            }
+        });
+        return stats;
+    }
+
+    // 取关记录记录的是最近一次发现取关的时间，恢复时只接受比本地更新的记录。
+    function mergeUnfollowRecordMap(target, importedRecords) {
+        const stats = { total: 0, added: 0, newer: 0, unchanged: 0 };
+        Object.keys(importedRecords).forEach(function (key) {
+            stats.total++;
+            if (!Object.prototype.hasOwnProperty.call(target, key)) {
+                target[key] = importedRecords[key];
+                stats.added++;
+            } else if (importedRecords[key] > target[key]) {
+                target[key] = importedRecords[key];
+                stats.newer++;
             } else {
                 stats.unchanged++;
             }
@@ -648,7 +698,8 @@
         const markedCount = countMarkedAccounts(collectMarkedAccountsForBackup());
         count.textContent = '当前本地：首次互关时间 ' + Object.keys(state.records).length
             + ' 条 · 首次关注时间 ' + Object.keys(state.followRecords).length
-            + ' 条 · 已标记账号 ' + markedCount + ' 个（所有 X 账号）';
+            + ' 条 · 已标记账号 ' + markedCount + ' 个 · 取关记录 '
+            + Object.keys(state.unfollowRecords).length + ' 条（所有 X 账号）';
     }
 
     function exportBackupToFile() {
@@ -669,7 +720,8 @@
             setBackupStatus('已导出 ' + backupDataLabel(
                 Object.keys(state.records).length,
                 Object.keys(state.followRecords).length,
-                markedCount
+                markedCount,
+                Object.keys(state.unfollowRecords).length
             ) + '到本地 JSON。', 'ok');
         } catch (error) {
             setBackupStatus('导出失败：' + String((error && error.message) || error), 'error');
@@ -687,14 +739,17 @@
         const records = parsed.records;
         const followRecords = parsed.followRecords;
         const markedScopes = parsed.markedAccounts;
+        const unfollowRecords = parsed.unfollowRecords;
         const source = sourceLabel || '备份文件';
         const count = Object.keys(records).length;
         const followCount = Object.keys(followRecords).length;
         const markedCount = countMarkedAccounts(markedScopes);
+        const unfollowCount = Object.keys(unfollowRecords).length;
         const confirmed = pageWindow.confirm(
-            '将从' + source + '合并 ' + backupDataLabel(count, followCount, markedCount) + '。\n'
+            '将从' + source + '合并 ' + backupDataLabel(count, followCount, markedCount, unfollowCount) + '。\n'
             + '首次互关时间、首次关注时间：同一账号两边都有记录时，保留更早的时间。\n'
-            + '已标记账号：本地已有的账号保留本地状态，只补充本地没有的账号。\n继续导入吗？'
+            + '已标记账号：本地已有的账号保留本地状态，只补充本地没有的账号。\n'
+            + '取关记录：同一账号保留较新的取关时间。\n继续导入吗？'
         );
         if (!confirmed) {
             setBackupStatus('已取消导入。', '');
@@ -703,8 +758,10 @@
         const stats = mergeRecordMap(state.records, records);
         const followStats = mergeRecordMap(state.followRecords, followRecords);
         const markedStats = mergeSummaryAccounts(markedScopes);
+        const unfollowStats = mergeUnfollowRecordMap(state.unfollowRecords, unfollowRecords);
         saveRecords(state.records);
         saveFollowRecords(state.followRecords);
+        saveUnfollowRecords(state.unfollowRecords);
         updateBackupDialogCount();
         scheduleScan(0);
         const messageParts = [];
@@ -719,6 +776,10 @@
         if (markedStats.total) {
             messageParts.push('已标记账号新增 ' + markedStats.added + ' 个，本地已有 '
                 + markedStats.kept + ' 个未覆盖');
+        }
+        if (unfollowStats.total) {
+            messageParts.push('取关记录新增 ' + unfollowStats.added + ' 条，更新为较新记录 '
+                + unfollowStats.newer + ' 条，未变 ' + unfollowStats.unchanged + ' 条');
         }
         setBackupStatus(
             '已从' + source + '导入：' + messageParts.join('；') + '。',
@@ -840,11 +901,12 @@
         const count = Object.keys(state.records).length;
         const followCount = Object.keys(state.followRecords).length;
         const markedCount = countMarkedAccounts(collectMarkedAccountsForBackup());
-        if (!count && !followCount && !markedCount) {
-            setBackupStatus('当前没有可备份的首次互关时间、首次关注时间或已标记账号数据。', 'error');
+        const unfollowCount = Object.keys(state.unfollowRecords).length;
+        if (!count && !followCount && !markedCount && !unfollowCount) {
+            setBackupStatus('当前没有可备份的首次互关时间、首次关注时间、已标记账号或取关记录。', 'error');
             return;
         }
-        const dataLabel = backupDataLabel(count, followCount, markedCount);
+        const dataLabel = backupDataLabel(count, followCount, markedCount, unfollowCount);
         if (!pageWindow.confirm('将把当前 ' + dataLabel + '上传到：\n' + url
             + '\n如果已有同名文件会被覆盖，继续吗？')) return;
         setBackupStatus('正在上传到 WebDAV…', 'busy');
@@ -897,7 +959,7 @@
                 </div>
                 <div class="xfi-backup-section">
                     <h3>本地文件</h3>
-                    <p class="xfi-backup-desc">导出为 JSON 文件，或从 JSON 文件合并恢复。内容包含首次互关时间、首次关注时间和已标记账号统计（所有 X 账号），不包含 X 登录信息或 WebDAV 密码。</p>
+                    <p class="xfi-backup-desc">导出为 JSON 文件，或从 JSON 文件合并恢复。内容包含首次互关时间、首次关注时间、已标记账号统计和取关记录（所有 X 账号），不包含 X 登录信息或 WebDAV 密码。</p>
                     <div class="xfi-backup-row">
                         <button type="button" class="xfi-backup-btn xfi-backup-btn-primary" data-action="export">导出本地 JSON</button>
                         <button type="button" class="xfi-backup-btn" data-action="import">导入本地 JSON</button>
@@ -1072,12 +1134,15 @@
         return { idKey: idKey, handleKey: handleKey, timestamp: timestamp };
     }
 
-    function getRecordState(user, handle) {
-        return getStoredState(state.records, user, handle);
-    }
-
-    function getFollowRecordState(user, handle) {
-        return getStoredState(state.followRecords, user, handle);
+    function countRecentUnfollows(now) {
+        const current = typeof now === 'number' && isFinite(now) ? now : Date.now();
+        const cutoff = current - DAY;
+        let count = 0;
+        Object.keys(state.unfollowRecords).forEach(function (key) {
+            const at = state.unfollowRecords[key];
+            if (typeof at === 'number' && at > cutoff && at <= current) count++;
+        });
+        return count;
     }
 
     // X virtualizes the Following list: only a small window of rows exists in
@@ -1089,6 +1154,7 @@
         if (!key) return;
         let changed = false;
         let item = state.summaryAccounts.get(key);
+        const wasFollowedBy = item ? item.followedBy : undefined;
         if (!item) {
             item = { userId: '', followedBy: undefined, isBlue: undefined };
             state.summaryAccounts.set(key, item);
@@ -1106,7 +1172,14 @@
             item.isBlue = isBlue;
             changed = true;
         }
-        if (changed) scheduleSummarySave();
+        const unfollowed = followedBy === false && wasFollowedBy === true;
+        if (unfollowed) {
+            rememberUnfollowEvent(userId || item.userId ? { id: userId || item.userId } : null, handle);
+        }
+        if (changed) {
+            if (unfollowed) flushSummarySave();
+            else scheduleSummarySave();
+        }
     }
 
     function mirrorUserToSummary(user) {
@@ -1114,6 +1187,7 @@
         const item = state.summaryAccounts.get(user.handle.toLowerCase());
         if (!item) return;
         let changed = false;
+        const wasFollowedBy = item.followedBy;
         if (user.id && item.userId !== user.id) {
             item.userId = user.id;
             changed = true;
@@ -1126,7 +1200,12 @@
             item.isBlue = user.isBlue;
             changed = true;
         }
-        if (changed) scheduleSummarySave();
+        const unfollowed = user.followedBy === false && wasFollowedBy === true;
+        if (unfollowed) rememberUnfollowEvent(user, user.handle);
+        if (changed) {
+            if (unfollowed) flushSummarySave();
+            else scheduleSummarySave();
+        }
     }
 
     // Older records were keyed by numeric id only, while a row rendered before its
@@ -1163,6 +1242,30 @@
     // ("首次关注"), used for accounts that have not followed us back.
     function rememberFirstFollowed(user, handle, fallbackAt) {
         return rememberTimestamp(state.followRecords, saveFollowRecords, user, handle, fallbackAt);
+    }
+
+    // 最近一次发现该账号不再回关我们的时间。重复发现同一状态不应刷新时间；
+    // 只有确认过 followedBy=true，随后又明确观察到 false 时才会调用这里。
+    function rememberUnfollowEvent(user, handle, fallbackAt) {
+        const found = getStoredState(state.unfollowRecords, user, handle);
+        const canonicalKey = found.idKey || found.handleKey;
+        if (!canonicalKey) return undefined;
+        const observedAt = typeof fallbackAt === 'number' && isFinite(fallbackAt) ? fallbackAt : Date.now();
+        const recordAt = found.timestamp !== undefined && found.timestamp > observedAt
+            ? found.timestamp
+            : observedAt;
+        let changed = false;
+        if (state.unfollowRecords[canonicalKey] !== recordAt) {
+            state.unfollowRecords[canonicalKey] = recordAt;
+            changed = true;
+        }
+        if (found.handleKey && found.handleKey !== canonicalKey
+            && Object.prototype.hasOwnProperty.call(state.unfollowRecords, found.handleKey)) {
+            delete state.unfollowRecords[found.handleKey];
+            changed = true;
+        }
+        if (changed) saveUnfollowRecords(state.unfollowRecords);
+        return recordAt;
     }
 
     function operationNameFromUrl(rawUrl) {
@@ -1679,17 +1782,23 @@
         head.className = 'xfi-summary-head';
         const title = document.createElement('span');
         title.className = 'xfi-summary-title';
-        title.textContent = 'Following 列表标记 · v0.2.9';
+        title.textContent = 'Following 列表标记 · v0.3.0';
         const count = document.createElement('span');
         count.className = 'xfi-summary-count';
         head.appendChild(title);
         head.appendChild(count);
+
+        const unfollows = document.createElement('div');
+        unfollows.className = 'xfi-summary-unfollows';
+        unfollows.textContent = '过去 24 小时取关：0 人';
+        unfollows.title = '只统计脚本曾确认互关、之后再次在 Following 列表看到时已不再回关你的账号；取关时间以脚本发现的时间为准。';
 
         const note = document.createElement('div');
         note.className = 'xfi-summary-note';
         note.textContent = '数字按账号去重，并保存在当前浏览器；刷新或重新打开后仍会保留，新看到的账号会继续累计。互关账号显示首次互关时间，未回关账号显示首次关注时间；时长从脚本首次发现时开始记录，不是 X 的真实关注时间。若列表没有出现高亮，请刷新页面重新读取。';
 
         summary.appendChild(head);
+        summary.appendChild(unfollows);
         summary.appendChild(note);
         const tools = document.createElement('div');
         tools.className = 'xfi-summary-tools';
@@ -1708,19 +1817,19 @@
 
     function ensureSummary() {
         let summary = document.querySelector('.xfi-summary');
-        if (summary) return summary;
-
         const primary = document.querySelector('[data-testid="primaryColumn"]')
             || document.querySelector('main[role="main"]')
             || document.querySelector('[role="main"]');
         if (!primary) return null;
 
-        summary = createSummary();
+        // 初次进入页面时 Following 列表和资料头部的渲染有先后差异。固定等到
+        // 列表第一项出现后再插入，避免卡片有时跑到资料头部上方、切换 tab
+        // 后又跑到列表上方。
         const firstCell = primary.querySelector('[data-testid="cellInnerDiv"], [data-testid="UserCell"]');
-        if (firstCell && firstCell.parentNode) {
+        if (!firstCell || !firstCell.parentNode || !primary.contains(firstCell)) return null;
+        if (!summary) summary = createSummary();
+        if (summary.parentNode !== firstCell.parentNode || summary.nextElementSibling !== firstCell) {
             firstCell.parentNode.insertBefore(summary, firstCell);
-        } else {
-            primary.prepend(summary);
         }
         return summary;
     }
@@ -1732,26 +1841,27 @@
         let mutual = 0;
         let nonMutual = 0;
         let noBlue = 0;
-        let timed = 0;
         const count = summary.querySelector('.xfi-summary-count');
         state.summaryAccounts.forEach(function (item, handle) {
             total++;
-            const idUser = item.userId ? { id: item.userId } : null;
             if (item.followedBy === true) {
                 mutual++;
-                const record = getRecordState(idUser, handle);
-                if (record.timestamp !== undefined) timed++;
             } else if (item.followedBy === false) {
                 nonMutual++;
-                const followRecord = getFollowRecordState(idUser, handle);
-                if (followRecord.timestamp !== undefined) timed++;
             }
             if (item.isBlue === false) noBlue++;
         });
         const label = total
-            ? '已标记 ' + total + ' 人：未回关 ' + nonMutual + ' · 无蓝V ' + noBlue + ' · 互关 ' + mutual + '（显示时间 ' + timed + '）'
+            ? '已标记 ' + total + ' 人：未回关 ' + nonMutual + ' · 无蓝V ' + noBlue + ' · 互关 ' + mutual
             : '当前列表还没有可标记的账号';
         if (count.textContent !== label) count.textContent = label;
+        const unfollowLine = summary.querySelector('.xfi-summary-unfollows');
+        if (unfollowLine) {
+            const recentUnfollows = countRecentUnfollows();
+            const unfollowLabel = '过去 24 小时取关：' + recentUnfollows + ' 人';
+            if (unfollowLine.textContent !== unfollowLabel) unfollowLine.textContent = unfollowLabel;
+            unfollowLine.classList.toggle('xfi-summary-unfollows-active', recentUnfollows > 0);
+        }
         const debug = summary.querySelector('.xfi-summary-debug');
         if (debug) {
             const d = state.lastScan;
@@ -1849,6 +1959,7 @@
             scheduleScan(0);
         }
         syncSummaryScope();
+        if (isOwnFollowingPage() && document.querySelector('.xfi-summary')) updateSummaryCounts();
         const today = new Date().toDateString();
         if (today !== state.lastDay) {
             state.lastDay = today;
@@ -1877,6 +1988,13 @@
                 document.querySelectorAll('.xfi-meta').forEach(function (node) { node.remove(); });
                 pageWindow.alert('已清除首次互关 / 首次关注时间记录。当前列表中的账号会从此刻重新记录。');
                 scheduleScan(0);
+            });
+            GM_registerMenuCommand('X Following Insights：清除取关记录', function () {
+                if (!pageWindow.confirm('确定清除全部取关记录吗？过去 24 小时取关人数会归零，之后再发现取关才会重新计数。')) return;
+                saveUnfollowRecords({});
+                state.unfollowRecords = {};
+                updateSummaryCounts();
+                pageWindow.alert('已清除取关记录。');
             });
         } catch (e) {}
     }
