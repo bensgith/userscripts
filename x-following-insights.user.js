@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Following Insights
 // @namespace    https://github.com/bensgith/userscripts
-// @version      0.3.0
-// @description  在 X 的 Following 列表里用颜色标出未回关和无蓝V的账号，显示首次互关 / 首次关注时间与过去 24 小时取关人数，并支持本地 JSON / WebDAV 备份恢复。
+// @version      0.5.0
+// @description  在 X 的 Following 列表里用颜色标出未回关和无蓝V的账号，支持每 24 小时自动后台全量检查（切页不中断），显示首次互关 / 首次关注时间、过去 24 小时取关人数与取关名单链接，并支持本地 JSON / WebDAV 备份恢复。
 // @author       Benjamin L
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -24,11 +24,17 @@
     const FOLLOW_STORAGE_KEY = 'xFollowingInsights.firstFollowed.v1';
     const UNFOLLOW_STORAGE_KEY = 'xFollowingInsights.unfollowed.v1';
     const SUMMARY_STORAGE_KEY = 'xFollowingInsights.markedAccounts.v1';
+    const SYNC_STORAGE_KEY = 'xFollowingInsights.syncState.v1';
     const DAV_CONFIG_KEY = 'xFollowingInsights.webdav.v1';
     const BACKUP_APP = 'x-following-insights';
-    const BACKUP_SCHEMA = 4;
+    const BACKUP_SCHEMA = 5;
     const DAV_FILENAME = 'x-following-insights-backup.json';
     const DAY = 24 * 60 * 60 * 1000;
+    const SYNC_COOLDOWN_MS = DAY;
+    const AUTO_SYNC_MIN_DELAY_MS = 1200;
+    const AUTO_SYNC_MAX_DELAY_MS = 1800;
+    const AUTO_SYNC_MAX_PAGES = 300;
+    const AUTO_SYNC_PREFERRED_COUNT = 50;
     const ROUTE_POLL_MS = 1000;
     const SUMMARY_SAVE_DELAY = 300;
 
@@ -81,6 +87,130 @@
         }
         .xfi-summary-unfollows.xfi-summary-unfollows-active {
             color: #f4212e;
+        }
+        .xfi-unfollow-list {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            margin: 6px 0 0;
+            padding: 0;
+            list-style: none;
+            max-height: 220px;
+            overflow-y: auto;
+        }
+        .xfi-unfollow-list[hidden] {
+            display: none;
+        }
+        .xfi-unfollow-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 5px 8px;
+            border: 1px solid rgba(244, 33, 46, 0.22);
+            border-radius: 10px;
+            background: rgba(244, 33, 46, 0.08);
+            font-size: 12px;
+            line-height: 1.35;
+        }
+        .xfi-unfollow-link {
+            display: inline-flex;
+            align-items: baseline;
+            gap: 6px;
+            min-width: 0;
+            flex: 1 1 auto;
+            color: inherit;
+            text-decoration: none;
+            overflow: hidden;
+        }
+        .xfi-unfollow-link:hover .xfi-unfollow-handle,
+        .xfi-unfollow-link:hover .xfi-unfollow-name {
+            text-decoration: underline;
+        }
+        .xfi-unfollow-name {
+            font-weight: 600;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .xfi-unfollow-handle {
+            color: #1d9bf0;
+            font-weight: 500;
+            flex-shrink: 0;
+            white-space: nowrap;
+        }
+        .xfi-unfollow-actions {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            flex-shrink: 0;
+        }
+        .xfi-unfollow-time {
+            opacity: 0.72;
+            font-size: 11px;
+            white-space: nowrap;
+        }
+        .xfi-unfollow-dismiss {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 20px;
+            height: 20px;
+            padding: 0;
+            border: 0;
+            border-radius: 999px;
+            background: transparent;
+            color: inherit;
+            opacity: 0.65;
+            font-family: inherit;
+            font-size: 15px;
+            line-height: 1;
+            cursor: pointer;
+        }
+        .xfi-unfollow-dismiss:hover {
+            opacity: 1;
+            background: rgba(244, 33, 46, 0.16);
+            color: #f4212e;
+        }
+        .xfi-summary-sync {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-top: 8px;
+            padding: 6px 10px;
+            border-radius: 10px;
+            background: rgba(29, 155, 240, 0.08);
+            font-size: 12px;
+            line-height: 1.4;
+        }
+        .xfi-summary-sync[data-state="paused"],
+        .xfi-summary-sync[data-state="error"] {
+            background: rgba(245, 165, 36, 0.12);
+        }
+        .xfi-sync-text {
+            min-width: 0;
+            flex: 1 1 auto;
+            opacity: 0.9;
+        }
+        .xfi-sync-btn {
+            flex-shrink: 0;
+            padding: 3px 10px;
+            border: 1px solid rgba(29, 155, 240, 0.45);
+            border-radius: 999px;
+            background: transparent;
+            color: #1d9bf0;
+            font-family: inherit;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .xfi-sync-btn:hover {
+            background: rgba(29, 155, 240, 0.14);
+        }
+        .xfi-sync-btn[hidden] {
+            display: none;
         }
         .xfi-summary-note {
             margin-top: 8px;
@@ -336,6 +466,24 @@
         records: loadRecords(),
         followRecords: loadFollowRecords(),
         unfollowRecords: loadUnfollowRecords(),
+        syncStates: loadSyncStates(),
+        rawFetch: null,
+        latestCapture: null,
+        autoSync: {
+            runId: 0,
+            scope: '',
+            status: 'idle',
+            pagesFetched: 0,
+            checkedIds: new Set(),
+            seenCursors: new Set(),
+            nextCursor: '',
+            template: null,
+            useOriginalCount: false,
+            pauseReason: '',
+            errorMessage: '',
+            controller: null,
+            timerId: null
+        },
         lastPath: location.pathname,
         lastDay: new Date().toDateString(),
         scanTimer: null,
@@ -406,12 +554,92 @@
         storageSet(FOLLOW_STORAGE_KEY, records);
     }
 
+    function sanitizeUnfollowEntry(raw) {
+        if (typeof raw === 'number' && isFinite(raw) && raw > 0) {
+            return { at: raw };
+        }
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        if (typeof raw.at !== 'number' || !isFinite(raw.at) || raw.at <= 0) return null;
+        const entry = { at: raw.at };
+        if (typeof raw.handle === 'string') {
+            const handle = raw.handle.replace(/^@/, '').trim();
+            if (handle) entry.handle = handle;
+        }
+        if (typeof raw.name === 'string') {
+            const name = raw.name.trim();
+            if (name) entry.name = name;
+        }
+        if (typeof raw.userId === 'string' || (typeof raw.userId === 'number' && isFinite(raw.userId))) {
+            const userId = String(raw.userId).trim();
+            if (userId) entry.userId = userId;
+        }
+        if (typeof raw.dismissedAt === 'number' && isFinite(raw.dismissedAt) && raw.dismissedAt > 0) {
+            entry.dismissedAt = raw.dismissedAt;
+        }
+        return entry;
+    }
+
+    function sanitizeUnfollowRecordMap(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+        const clean = {};
+        Object.keys(raw).forEach(function (key) {
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') return;
+            const entry = sanitizeUnfollowEntry(raw[key]);
+            if (entry) clean[key] = entry;
+        });
+        return clean;
+    }
+
     function loadUnfollowRecords() {
-        return sanitizeRecordMap(storageGet(UNFOLLOW_STORAGE_KEY, {}));
+        return sanitizeUnfollowRecordMap(storageGet(UNFOLLOW_STORAGE_KEY, {}));
     }
 
     function saveUnfollowRecords(records) {
         storageSet(UNFOLLOW_STORAGE_KEY, records);
+    }
+
+    function sanitizeSyncStateEntry(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        const lastFullSyncAt = typeof raw.lastFullSyncAt === 'number' && isFinite(raw.lastFullSyncAt) && raw.lastFullSyncAt > 0
+            ? raw.lastFullSyncAt
+            : 0;
+        const lastCheckedCount = typeof raw.lastCheckedCount === 'number' && isFinite(raw.lastCheckedCount) && raw.lastCheckedCount >= 0
+            ? Math.floor(raw.lastCheckedCount)
+            : 0;
+        if (!lastFullSyncAt) return null;
+        return {
+            lastFullSyncAt: lastFullSyncAt,
+            lastCheckedCount: lastCheckedCount
+        };
+    }
+
+    function loadSyncStates() {
+        const raw = storageGet(SYNC_STORAGE_KEY, {});
+        const clean = {};
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
+        Object.keys(raw).forEach(function (scope) {
+            if (!scope || scope === '__proto__' || scope === 'constructor' || scope === 'prototype') return;
+            const entry = sanitizeSyncStateEntry(raw[scope]);
+            if (entry) clean[scope] = entry;
+        });
+        return clean;
+    }
+
+    function saveSyncStates(syncStates) {
+        storageSet(SYNC_STORAGE_KEY, syncStates);
+    }
+
+    function setScopeSyncState(scope, lastFullSyncAt, lastCheckedCount) {
+        if (!scope) return;
+        if (!lastFullSyncAt) {
+            delete state.syncStates[scope];
+        } else {
+            state.syncStates[scope] = {
+                lastFullSyncAt: lastFullSyncAt,
+                lastCheckedCount: Math.max(0, Math.floor(lastCheckedCount || 0))
+            };
+        }
+        saveSyncStates(state.syncStates);
     }
 
     function sanitizeSummaryBucket(raw) {
@@ -503,6 +731,9 @@
     function syncSummaryScope() {
         const scope = getViewerScope();
         if (!scope || scope === state.summaryScope) return;
+        // Do not downgrade an identified account scope to 'default' during
+        // transient SPA route/DOM updates.
+        if (state.summaryScope && state.summaryScope !== 'default' && scope === 'default') return;
         if (state.summaryScope) flushSummarySave();
         state.summaryScope = scope;
         state.summaryAccounts = loadSummaryAccounts(scope);
@@ -598,7 +829,7 @@
         const records = sanitizeRecordMap(recordSource);
         const followRecords = sanitizeRecordMap(followSource);
         const markedAccounts = sanitizeSummaryScopes(markedSource);
-        const unfollowRecords = sanitizeRecordMap(unfollowSource);
+        const unfollowRecords = sanitizeUnfollowRecordMap(unfollowSource);
         if (!Object.keys(records).length && !Object.keys(followRecords).length
             && !Object.keys(markedAccounts).length && !Object.keys(unfollowRecords).length) {
             throw new Error('备份里没有可导入的首次互关时间、首次关注时间、已标记账号或取关记录');
@@ -632,14 +863,53 @@
     function mergeUnfollowRecordMap(target, importedRecords) {
         const stats = { total: 0, added: 0, newer: 0, unchanged: 0 };
         Object.keys(importedRecords).forEach(function (key) {
+            const imp = sanitizeUnfollowEntry(importedRecords[key]);
+            if (!imp) return;
             stats.total++;
             if (!Object.prototype.hasOwnProperty.call(target, key)) {
-                target[key] = importedRecords[key];
+                target[key] = Object.assign({}, imp);
                 stats.added++;
-            } else if (importedRecords[key] > target[key]) {
-                target[key] = importedRecords[key];
+                return;
+            }
+            const cur = sanitizeUnfollowEntry(target[key]);
+            if (!cur) {
+                target[key] = Object.assign({}, imp);
+                stats.added++;
+                return;
+            }
+            if (imp.at > cur.at) {
+                const merged = {
+                    at: imp.at
+                };
+                const handle = imp.handle || cur.handle;
+                const name = imp.name || cur.name;
+                const userId = imp.userId || cur.userId;
+                if (handle) merged.handle = handle;
+                if (name) merged.name = name;
+                if (userId) merged.userId = userId;
+                const dismissedAt = Math.max(imp.dismissedAt || 0, cur.dismissedAt || 0);
+                if (dismissedAt >= imp.at) merged.dismissedAt = dismissedAt;
+                target[key] = merged;
                 stats.newer++;
             } else {
+                let updated = false;
+                if (!cur.handle && imp.handle) {
+                    cur.handle = imp.handle;
+                    updated = true;
+                }
+                if (!cur.name && imp.name) {
+                    cur.name = imp.name;
+                    updated = true;
+                }
+                if (!cur.userId && imp.userId) {
+                    cur.userId = imp.userId;
+                    updated = true;
+                }
+                if (imp.dismissedAt && imp.dismissedAt >= cur.at && (!cur.dismissedAt || imp.dismissedAt > cur.dismissedAt)) {
+                    cur.dismissedAt = imp.dismissedAt;
+                    updated = true;
+                }
+                if (updated) target[key] = cur;
                 stats.unchanged++;
             }
         });
@@ -959,7 +1229,7 @@
                 </div>
                 <div class="xfi-backup-section">
                     <h3>本地文件</h3>
-                    <p class="xfi-backup-desc">导出为 JSON 文件，或从 JSON 文件合并恢复。内容包含首次互关时间、首次关注时间、已标记账号统计和取关记录（所有 X 账号），不包含 X 登录信息或 WebDAV 密码。</p>
+                    <p class="xfi-backup-desc">导出为 JSON 文件，或从 JSON 文件合并恢复。内容包含首次互关时间、首次关注时间、已标记账号统计和取关记录（含取关账号链接与时间，所有 X 账号），不包含 X 登录信息或 WebDAV 密码。</p>
                     <div class="xfi-backup-row">
                         <button type="button" class="xfi-backup-btn xfi-backup-btn-primary" data-action="export">导出本地 JSON</button>
                         <button type="button" class="xfi-backup-btn" data-action="import">导入本地 JSON</button>
@@ -1116,7 +1386,11 @@
     }
 
     function recordKey(userId) {
-        return getViewerScope() + '|' + userId;
+        const scope = getViewerScope();
+        const effective = scope && scope !== 'default'
+            ? scope
+            : (state.summaryScope && state.summaryScope !== 'default' ? state.summaryScope : 'default');
+        return effective + '|' + userId;
     }
 
     function getStoredState(records, user, handle) {
@@ -1134,15 +1408,97 @@
         return { idKey: idKey, handleKey: handleKey, timestamp: timestamp };
     }
 
-    function countRecentUnfollows(now) {
+    function getUnfollowRecordAt(entry) {
+        if (typeof entry === 'number' && isFinite(entry) && entry > 0) return entry;
+        if (entry && typeof entry === 'object' && typeof entry.at === 'number' && isFinite(entry.at) && entry.at > 0) {
+            return entry.at;
+        }
+        return 0;
+    }
+
+    function isUnfollowRecordDismissed(entry) {
+        if (!entry || typeof entry !== 'object') return false;
+        const at = getUnfollowRecordAt(entry);
+        return typeof entry.dismissedAt === 'number' && isFinite(entry.dismissedAt) && entry.dismissedAt >= at;
+    }
+
+    function findHandleByUserIdInSummary(userId) {
+        if (!userId) return '';
+        let found = '';
+        state.summaryAccounts.forEach(function (item, handle) {
+            if (!found && item && item.userId === userId) found = handle;
+        });
+        return found;
+    }
+
+    function resolveUnfollowProfile(key, entry) {
+        const parsed = sanitizeUnfollowEntry(entry) || {};
+        const sep = String(key || '').indexOf('|');
+        const rawTarget = sep !== -1 ? String(key).slice(sep + 1) : String(key || '');
+        const targetHandle = rawTarget.indexOf('h:') === 0
+            ? rawTarget.slice(2)
+            : (rawTarget.indexOf('handle:') === 0 ? rawTarget.slice(7) : '');
+        const userId = parsed.userId || (targetHandle ? '' : rawTarget);
+        const liveById = userId ? state.usersById.get(userId) : null;
+        let handle = (liveById && liveById.handle) || parsed.handle || targetHandle || '';
+        if (!handle && userId) handle = findHandleByUserIdInSummary(userId);
+        const liveByHandle = handle ? state.usersByHandle.get(handle.toLowerCase()) : null;
+        const name = (liveById && liveById.name) || (liveByHandle && liveByHandle.name) || parsed.name || '';
+        let url = '';
+        if (handle) url = 'https://x.com/' + encodeURIComponent(handle);
+        else if (/^\d+$/.test(userId)) url = 'https://x.com/i/user/' + userId;
+        return {
+            handle: handle,
+            name: name,
+            userId: userId,
+            url: url
+        };
+    }
+
+    function getRecentUnfollows(now) {
         const current = typeof now === 'number' && isFinite(now) ? now : Date.now();
         const cutoff = current - DAY;
-        let count = 0;
+        const scope = getViewerScope();
+        const effective = scope && scope !== 'default'
+            ? scope
+            : (state.summaryScope && state.summaryScope !== 'default' ? state.summaryScope : 'default');
+        const prefix = effective + '|';
+        const items = [];
         Object.keys(state.unfollowRecords).forEach(function (key) {
-            const at = state.unfollowRecords[key];
-            if (typeof at === 'number' && at > cutoff && at <= current) count++;
+            if (key.indexOf(prefix) !== 0) return;
+            const entry = state.unfollowRecords[key];
+            const at = getUnfollowRecordAt(entry);
+            if (!at || at <= cutoff || at > current) return;
+            if (isUnfollowRecordDismissed(entry)) return;
+            const profile = resolveUnfollowProfile(key, entry);
+            items.push({
+                key: key,
+                at: at,
+                handle: profile.handle,
+                name: profile.name,
+                userId: profile.userId,
+                url: profile.url
+            });
         });
-        return count;
+        items.sort(function (a, b) {
+            return b.at - a.at;
+        });
+        return items;
+    }
+
+    function countRecentUnfollows(now) {
+        return getRecentUnfollows(now).length;
+    }
+
+    function dismissUnfollowRecord(key, at) {
+        if (!key || !Object.prototype.hasOwnProperty.call(state.unfollowRecords, key)) return false;
+        const entry = sanitizeUnfollowEntry(state.unfollowRecords[key]);
+        if (!entry) return false;
+        const now = typeof at === 'number' && isFinite(at) ? at : Date.now();
+        entry.dismissedAt = Math.max(now, entry.at);
+        state.unfollowRecords[key] = entry;
+        saveUnfollowRecords(state.unfollowRecords);
+        return true;
     }
 
     // X virtualizes the Following list: only a small window of rows exists in
@@ -1174,7 +1530,11 @@
         }
         const unfollowed = followedBy === false && wasFollowedBy === true;
         if (unfollowed) {
-            rememberUnfollowEvent(userId || item.userId ? { id: userId || item.userId } : null, handle);
+            const resolvedId = userId || item.userId;
+            const cachedUser = (resolvedId ? state.usersById.get(resolvedId) : null)
+                || state.usersByHandle.get(key)
+                || (resolvedId ? { id: resolvedId, handle: handle } : null);
+            rememberUnfollowEvent(cachedUser, handle);
         }
         if (changed) {
             if (unfollowed) flushSummarySave();
@@ -1247,25 +1607,128 @@
     // 最近一次发现该账号不再回关我们的时间。重复发现同一状态不应刷新时间；
     // 只有确认过 followedBy=true，随后又明确观察到 false 时才会调用这里。
     function rememberUnfollowEvent(user, handle, fallbackAt) {
-        const found = getStoredState(state.unfollowRecords, user, handle);
-        const canonicalKey = found.idKey || found.handleKey;
+        const resolvedUser = user
+            || (handle ? state.usersByHandle.get(String(handle).replace(/^@/, '').toLowerCase()) : null);
+        const rawId = resolvedUser && resolvedUser.id ? String(resolvedUser.id) : '';
+        const idKey = rawId ? recordKey(rawId) : '';
+        const cleanHandle = String((resolvedUser && resolvedUser.handle) || handle || '').replace(/^@/, '').trim();
+        const handleKey = cleanHandle ? recordKey('h:' + cleanHandle.toLowerCase()) : '';
+        const canonicalKey = idKey || handleKey;
         if (!canonicalKey) return undefined;
+
+        const idEntry = idKey && Object.prototype.hasOwnProperty.call(state.unfollowRecords, idKey)
+            ? sanitizeUnfollowEntry(state.unfollowRecords[idKey])
+            : null;
+        const handleEntry = handleKey && handleKey !== idKey && Object.prototype.hasOwnProperty.call(state.unfollowRecords, handleKey)
+            ? sanitizeUnfollowEntry(state.unfollowRecords[handleKey])
+            : null;
+        const existingAtTarget = Object.prototype.hasOwnProperty.call(state.unfollowRecords, canonicalKey)
+            && typeof state.unfollowRecords[canonicalKey] === 'object'
+            ? sanitizeUnfollowEntry(state.unfollowRecords[canonicalKey])
+            : null;
         const observedAt = typeof fallbackAt === 'number' && isFinite(fallbackAt) ? fallbackAt : Date.now();
-        const recordAt = found.timestamp !== undefined && found.timestamp > observedAt
-            ? found.timestamp
-            : observedAt;
+        const existingAt = Math.max(idEntry ? idEntry.at : 0, handleEntry ? handleEntry.at : 0);
+        const recordAt = existingAt > observedAt ? existingAt : observedAt;
+
+        const nextEntry = { at: recordAt };
+        const nextHandle = cleanHandle || (idEntry && idEntry.handle) || (handleEntry && handleEntry.handle) || '';
+        const nextName = String((resolvedUser && resolvedUser.name)
+            || (idEntry && idEntry.name)
+            || (handleEntry && handleEntry.name)
+            || '').trim();
+        const nextUserId = (rawId && rawId.indexOf('h:') !== 0 && rawId.indexOf('handle:') !== 0)
+            ? rawId
+            : ((idEntry && idEntry.userId) || (handleEntry && handleEntry.userId) || '');
+        if (nextHandle) nextEntry.handle = nextHandle;
+        if (nextName) nextEntry.name = nextName;
+        if (nextUserId) nextEntry.userId = nextUserId;
+
+        const existingDismissed = Math.max(
+            idEntry && idEntry.dismissedAt ? idEntry.dismissedAt : 0,
+            handleEntry && handleEntry.dismissedAt ? handleEntry.dismissedAt : 0
+        );
+        if (existingDismissed && existingDismissed >= recordAt && observedAt <= existingAt) {
+            nextEntry.dismissedAt = existingDismissed;
+        }
+
         let changed = false;
-        if (state.unfollowRecords[canonicalKey] !== recordAt) {
-            state.unfollowRecords[canonicalKey] = recordAt;
+        if (!existingAtTarget
+            || existingAtTarget.at !== nextEntry.at
+            || (existingAtTarget.handle || '') !== (nextEntry.handle || '')
+            || (existingAtTarget.name || '') !== (nextEntry.name || '')
+            || (existingAtTarget.userId || '') !== (nextEntry.userId || '')
+            || (existingAtTarget.dismissedAt || 0) !== (nextEntry.dismissedAt || 0)) {
+            state.unfollowRecords[canonicalKey] = nextEntry;
             changed = true;
         }
-        if (found.handleKey && found.handleKey !== canonicalKey
-            && Object.prototype.hasOwnProperty.call(state.unfollowRecords, found.handleKey)) {
-            delete state.unfollowRecords[found.handleKey];
+        if (handleKey && handleKey !== canonicalKey
+            && Object.prototype.hasOwnProperty.call(state.unfollowRecords, handleKey)) {
+            delete state.unfollowRecords[handleKey];
             changed = true;
         }
         if (changed) saveUnfollowRecords(state.unfollowRecords);
         return recordAt;
+    }
+
+    // 当后续在列表里再次看到已记录取关的账号时，补充缺失的 handle / 昵称，
+    // 或把纯 handle 键归一化到稳定的数字 userId 键，不改动原取关时间与移除状态。
+    function enrichUnfollowRecord(user, handle) {
+        const resolvedUser = user
+            || (handle ? state.usersByHandle.get(String(handle).replace(/^@/, '').toLowerCase()) : null);
+        const rawId = resolvedUser && resolvedUser.id ? String(resolvedUser.id) : '';
+        const idKey = rawId ? recordKey(rawId) : '';
+        const cleanHandle = String((resolvedUser && resolvedUser.handle) || handle || '').replace(/^@/, '').trim();
+        const handleKey = cleanHandle ? recordKey('h:' + cleanHandle.toLowerCase()) : '';
+        const canonicalKey = idKey || handleKey;
+        if (!canonicalKey) return;
+
+        const idEntry = idKey && Object.prototype.hasOwnProperty.call(state.unfollowRecords, idKey)
+            ? sanitizeUnfollowEntry(state.unfollowRecords[idKey])
+            : null;
+        const handleEntry = handleKey && handleKey !== idKey && Object.prototype.hasOwnProperty.call(state.unfollowRecords, handleKey)
+            ? sanitizeUnfollowEntry(state.unfollowRecords[handleKey])
+            : null;
+        if (!idEntry && !handleEntry) return;
+
+        const existingAtTarget = Object.prototype.hasOwnProperty.call(state.unfollowRecords, canonicalKey)
+            && typeof state.unfollowRecords[canonicalKey] === 'object'
+            ? sanitizeUnfollowEntry(state.unfollowRecords[canonicalKey])
+            : null;
+        const at = Math.max(idEntry ? idEntry.at : 0, handleEntry ? handleEntry.at : 0);
+        const nextEntry = { at: at };
+        const nextHandle = cleanHandle || (idEntry && idEntry.handle) || (handleEntry && handleEntry.handle) || '';
+        const nextName = String((resolvedUser && resolvedUser.name)
+            || (idEntry && idEntry.name)
+            || (handleEntry && handleEntry.name)
+            || '').trim();
+        const nextUserId = (rawId && rawId.indexOf('h:') !== 0 && rawId.indexOf('handle:') !== 0)
+            ? rawId
+            : ((idEntry && idEntry.userId) || (handleEntry && handleEntry.userId) || '');
+        if (nextHandle) nextEntry.handle = nextHandle;
+        if (nextName) nextEntry.name = nextName;
+        if (nextUserId) nextEntry.userId = nextUserId;
+        const dismissedAt = Math.max(
+            idEntry && idEntry.dismissedAt ? idEntry.dismissedAt : 0,
+            handleEntry && handleEntry.dismissedAt ? handleEntry.dismissedAt : 0
+        );
+        if (dismissedAt >= at) nextEntry.dismissedAt = dismissedAt;
+
+        let changed = false;
+        if (!existingAtTarget
+            || existingAtTarget.at !== nextEntry.at
+            || (existingAtTarget.handle || '') !== (nextEntry.handle || '')
+            || (existingAtTarget.name || '') !== (nextEntry.name || '')
+            || (existingAtTarget.userId || '') !== (nextEntry.userId || '')
+            || (existingAtTarget.dismissedAt || 0) !== (nextEntry.dismissedAt || 0)) {
+            state.unfollowRecords[canonicalKey] = nextEntry;
+            changed = true;
+        }
+        if (handleKey && handleKey !== canonicalKey
+            && Object.prototype.hasOwnProperty.call(state.unfollowRecords, handleKey)) {
+            delete state.unfollowRecords[handleKey];
+            changed = true;
+        }
+        if (changed) saveUnfollowRecords(state.unfollowRecords);
     }
 
     function operationNameFromUrl(rawUrl) {
@@ -1349,11 +1812,456 @@
         return users;
     }
 
-    function ingestPayload(payload) {
-        const users = collectUsers(payload);
-        if (!users.length) return;
+    function extractBottomCursor(root) {
+        const stack = [root];
+        const seen = new WeakSet();
+        let found = '';
+        while (stack.length) {
+            const value = stack.pop();
+            if (!value || typeof value !== 'object' || seen.has(value)) continue;
+            seen.add(value);
+            if (Array.isArray(value)) {
+                for (let i = value.length - 1; i >= 0; i--) stack.push(value[i]);
+                continue;
+            }
+            const cursorType = value.cursorType || value.cursor_type;
+            if (cursorType === 'Bottom' && typeof value.value === 'string' && value.value.trim()) {
+                found = value.value.trim();
+            }
+            const keys = Object.keys(value);
+            for (let i = keys.length - 1; i >= 0; i--) stack.push(value[keys[i]]);
+        }
+        return found;
+    }
 
-        const canRecord = isOwnFollowingPage();
+    function readCookieValue(name) {
+        try {
+            const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const match = document.cookie.match(new RegExp('(?:^|;\\s*)' + escaped + '=([^;]+)'));
+            return match ? safeDecode(match[1]) : '';
+        } catch (e) {
+            return '';
+        }
+    }
+
+    function cloneHeadersObject(source, target) {
+        const out = target || {};
+        if (!source) return out;
+        try {
+            if (typeof source.forEach === 'function') {
+                source.forEach(function (val, key) {
+                    const lower = String(key || '').toLowerCase();
+                    if (lower && val !== undefined && val !== null) out[lower] = String(val);
+                });
+                return out;
+            }
+        } catch (e) {}
+        if (Array.isArray(source)) {
+            source.forEach(function (pair) {
+                if (Array.isArray(pair) && pair.length >= 2) {
+                    const lower = String(pair[0] || '').toLowerCase();
+                    if (lower && pair[1] !== undefined && pair[1] !== null) out[lower] = String(pair[1]);
+                }
+            });
+            return out;
+        }
+        if (typeof source === 'object') {
+            Object.keys(source).forEach(function (key) {
+                const lower = String(key || '').toLowerCase();
+                if (lower && source[key] !== undefined && source[key] !== null) out[lower] = String(source[key]);
+            });
+        }
+        return out;
+    }
+
+    function sanitizeReplayHeaders(headers) {
+        const clean = cloneHeadersObject(headers, {});
+        delete clean.host;
+        delete clean['content-length'];
+        delete clean.cookie;
+        delete clean.origin;
+        delete clean.referer;
+        delete clean['user-agent'];
+        if (!clean['x-csrf-token']) {
+            const ct0 = readCookieValue('ct0');
+            if (ct0) clean['x-csrf-token'] = ct0;
+        }
+        return clean;
+    }
+
+    function parseFollowingUrlInfo(rawUrl) {
+        try {
+            const url = new URL(String(rawUrl), location.href);
+            const rawVars = url.searchParams.get('variables');
+            if (!rawVars) return null;
+            const variables = JSON.parse(rawVars);
+            if (!variables || typeof variables !== 'object' || Array.isArray(variables)) return null;
+            return {
+                href: url.href,
+                variables: variables
+            };
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function buildFollowingTemplate(method, rawUrl, headers, body) {
+        const parsed = parseFollowingUrlInfo(rawUrl);
+        if (!parsed) return null;
+        return {
+            method: String(method || 'GET').toUpperCase(),
+            url: parsed.href,
+            headers: sanitizeReplayHeaders(headers),
+            body: typeof body === 'string' ? body : null,
+            hasCursor: Boolean(parsed.variables.cursor),
+            originalCount: Number(parsed.variables.count) > 0 ? Number(parsed.variables.count) : 20
+        };
+    }
+
+    function captureFetchRequest(input, init, url) {
+        try {
+            const isReqObj = input && typeof input === 'object' && typeof input.url === 'string';
+            const method = (init && init.method) || (isReqObj && input.method) || 'GET';
+            const headers = {};
+            if (isReqObj && input.headers) cloneHeadersObject(input.headers, headers);
+            if (init && init.headers) cloneHeadersObject(init.headers, headers);
+            const body = init && typeof init.body === 'string' ? init.body : null;
+            return buildFollowingTemplate(method, url, headers, body);
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function buildPageUrl(template, cursor, useOriginalCount) {
+        const url = new URL(template.url, location.href);
+        const rawVars = url.searchParams.get('variables');
+        const vars = rawVars ? JSON.parse(rawVars) : {};
+        if (cursor) vars.cursor = cursor;
+        else delete vars.cursor;
+        if (useOriginalCount) {
+            vars.count = template.originalCount || 20;
+        } else {
+            vars.count = Math.max(template.originalCount || 20, AUTO_SYNC_PREFERRED_COUNT);
+        }
+        url.searchParams.set('variables', JSON.stringify(vars));
+        return url.href;
+    }
+
+    function shouldAutoSyncForScope(scope, now) {
+        if (!scope) return false;
+        const current = typeof now === 'number' && isFinite(now) ? now : Date.now();
+        const entry = state.syncStates[scope];
+        if (!entry || !entry.lastFullSyncAt) return true;
+        return current - entry.lastFullSyncAt >= SYNC_COOLDOWN_MS;
+    }
+
+    function clearAutoSyncTimer() {
+        if (state.autoSync.timerId !== null) {
+            clearTimeout(state.autoSync.timerId);
+            state.autoSync.timerId = null;
+        }
+    }
+
+    function abortAutoSyncController() {
+        clearAutoSyncTimer();
+        if (state.autoSync.controller) {
+            try {
+                state.autoSync.controller.abort();
+            } catch (e) {}
+            state.autoSync.controller = null;
+        }
+    }
+
+    function stopAutoSync(nextStatus, reason, message) {
+        state.autoSync.runId++;
+        abortAutoSyncController();
+        state.autoSync.status = nextStatus || 'idle';
+        state.autoSync.pauseReason = reason || '';
+        state.autoSync.errorMessage = message || '';
+        if (isOwnFollowingPage()) updateSummaryCounts();
+    }
+
+    function waitInterruptible(ms, signal) {
+        return new Promise(function (resolve, reject) {
+            if (signal && signal.aborted) {
+                reject(new Error('Aborted'));
+                return;
+            }
+            const timer = setTimeout(function () {
+                state.autoSync.timerId = null;
+                if (signal && onAbort) {
+                    try { signal.removeEventListener('abort', onAbort); } catch (e) {}
+                }
+                resolve();
+            }, ms);
+            state.autoSync.timerId = timer;
+            function onAbort() {
+                clearTimeout(timer);
+                state.autoSync.timerId = null;
+                reject(new Error('Aborted'));
+            }
+            if (signal && typeof signal.addEventListener === 'function') {
+                signal.addEventListener('abort', onAbort, { once: true });
+            }
+        });
+    }
+
+    function randomSyncDelay() {
+        return AUTO_SYNC_MIN_DELAY_MS + Math.floor(Math.random() * (AUTO_SYNC_MAX_DELAY_MS - AUTO_SYNC_MIN_DELAY_MS + 1));
+    }
+
+    function finishAutoSync(runId) {
+        const job = state.autoSync;
+        if (job.runId !== runId) return;
+        abortAutoSyncController();
+        job.status = 'done';
+        job.pauseReason = '';
+        job.errorMessage = '';
+        job.nextCursor = '';
+        const finishedAt = Date.now();
+        const totalChecked = job.checkedIds.size;
+        setScopeSyncState(job.scope, finishedAt, totalChecked);
+        flushSummarySave();
+        if (isOwnFollowingPage()) {
+            updateSummaryCounts();
+            scheduleScan(0);
+        }
+    }
+
+    async function runAutoSyncLoop(runId) {
+        const job = state.autoSync;
+        const controller = job.controller;
+        const signal = controller ? controller.signal : undefined;
+        const fetchFn = state.rawFetch || pageWindow.fetch;
+        if (typeof fetchFn !== 'function') {
+            stopAutoSync('error', 'fetch', '当前环境不支持后台请求');
+            return;
+        }
+
+        while (job.runId === runId && job.status === 'running') {
+            const currentScope = getViewerScope();
+            if (currentScope && currentScope !== 'default' && currentScope !== job.scope) {
+                stopAutoSync('idle', '', '');
+                return;
+            }
+            if (!job.template) {
+                stopAutoSync('error', 'template', '缺少列表请求参数，请刷新页面后再试');
+                return;
+            }
+            if (job.pagesFetched >= AUTO_SYNC_MAX_PAGES) {
+                stopAutoSync('paused', 'cap', '已达单轮安全上限（' + AUTO_SYNC_MAX_PAGES + ' 页）');
+                return;
+            }
+
+            if (job.pagesFetched > 0) {
+                try {
+                    await waitInterruptible(randomSyncDelay(), signal);
+                } catch (e) {
+                    return;
+                }
+            }
+            if (job.runId !== runId || job.status !== 'running') return;
+
+            let nextUrl;
+            try {
+                nextUrl = buildPageUrl(job.template, job.nextCursor, job.useOriginalCount);
+            } catch (e) {
+                stopAutoSync('error', 'url', '无法构造分页请求参数');
+                return;
+            }
+
+            let response;
+            try {
+                const reqInit = {
+                    method: job.template.method || 'GET',
+                    headers: sanitizeReplayHeaders(job.template.headers),
+                    credentials: 'include'
+                };
+                if (signal) reqInit.signal = signal;
+                if (reqInit.method !== 'GET' && reqInit.method !== 'HEAD' && job.template.body !== null) {
+                    reqInit.body = job.template.body;
+                }
+                response = await fetchFn.call(pageWindow, nextUrl, reqInit);
+            } catch (err) {
+                if (job.runId !== runId || (signal && signal.aborted)) return;
+                stopAutoSync('error', 'network', '网络请求失败，可点击重试');
+                return;
+            }
+
+            if (job.runId !== runId || job.status !== 'running') return;
+
+            if (response && (response.status === 400 || response.status === 422) && !job.useOriginalCount) {
+                job.useOriginalCount = true;
+                continue;
+            }
+            if (response && response.status === 429) {
+                stopAutoSync('paused', 'ratelimit', '遇到 X 频控 (429)，已保留断点');
+                return;
+            }
+            if (response && (response.status === 401 || response.status === 403 || response.status === 404)) {
+                stopAutoSync('error', 'blocked', '后台续拉被 X 拒绝 (HTTP ' + response.status + ')，请手动向下滚动');
+                return;
+            }
+            if (!response || response.ok === false) {
+                const code = response && response.status ? response.status : '未知';
+                stopAutoSync('error', 'http', '请求失败 (HTTP ' + code + ')');
+                return;
+            }
+
+            let payload;
+            try {
+                payload = await response.json();
+            } catch (err) {
+                stopAutoSync('error', 'parse', '响应解析失败');
+                return;
+            }
+
+            if (job.runId !== runId || job.status !== 'running') return;
+
+            const currentScopeAfter = getViewerScope();
+            if (currentScopeAfter && currentScopeAfter !== 'default' && currentScopeAfter !== job.scope) {
+                stopAutoSync('idle', '', '');
+                return;
+            }
+
+            const pageUsers = ingestPayload(payload, { fromAutoSync: true, syncScope: job.scope });
+            pageUsers.forEach(function (user) {
+                if (user && user.id) job.checkedIds.add(user.id);
+            });
+            job.pagesFetched++;
+            if (isOwnFollowingPage()) updateSummaryCounts();
+
+            const nextBottom = extractBottomCursor(payload);
+            if (!pageUsers.length || !nextBottom || job.seenCursors.has(nextBottom)) {
+                finishAutoSync(runId);
+                return;
+            }
+            job.seenCursors.add(nextBottom);
+            job.nextCursor = nextBottom;
+        }
+    }
+
+    function startAutoSyncFromState(options) {
+        const opts = options || {};
+        const capture = opts.capture || state.latestCapture;
+        const scope = opts.scope || (capture && capture.scope) || getViewerScope();
+        if (!scope) return false;
+        const template = opts.template || (capture && capture.template);
+        if (!template) {
+            stopAutoSync('error', 'template', '尚未捕获列表请求，请刷新一次页面');
+            return false;
+        }
+
+        abortAutoSyncController();
+        const job = state.autoSync;
+        job.runId++;
+        const runId = job.runId;
+        job.scope = scope;
+        job.status = 'running';
+        job.template = template;
+        job.useOriginalCount = false;
+        job.pauseReason = '';
+        job.errorMessage = '';
+        job.controller = typeof AbortController === 'function' ? new AbortController() : null;
+        job.checkedIds = new Set();
+        job.seenCursors = new Set();
+
+        if (opts.resume && opts.nextCursor) {
+            job.nextCursor = opts.nextCursor;
+            job.pagesFetched = opts.pagesFetched || 1;
+            if (opts.checkedIds) opts.checkedIds.forEach(function (id) { job.checkedIds.add(id); });
+            if (opts.seenCursors) opts.seenCursors.forEach(function (c) { job.seenCursors.add(c); });
+        } else if (opts.startAfterFirstPage && capture && capture.bottomCursor) {
+            job.pagesFetched = 1;
+            (capture.initialUserIds || []).forEach(function (id) { job.checkedIds.add(id); });
+            job.seenCursors.add(capture.bottomCursor);
+            job.nextCursor = capture.bottomCursor;
+        } else {
+            job.pagesFetched = 0;
+            job.nextCursor = '';
+        }
+
+        if (isOwnFollowingPage()) updateSummaryCounts();
+        runAutoSyncLoop(runId);
+        return true;
+    }
+
+    function resumeAutoSync() {
+        const job = state.autoSync;
+        if (job.status !== 'paused' && job.status !== 'error') return false;
+        if (!job.nextCursor) {
+            return startAutoSyncFromState({ scope: job.scope || getViewerScope(), template: job.template });
+        }
+        return startAutoSyncFromState({
+            scope: job.scope,
+            template: job.template,
+            resume: true,
+            nextCursor: job.nextCursor,
+            pagesFetched: job.pagesFetched,
+            checkedIds: job.checkedIds,
+            seenCursors: job.seenCursors
+        });
+    }
+
+    function handleCapturedFollowingResponse(template, payload) {
+        const ownPage = isOwnFollowingPage();
+        const users = ingestPayload(payload);
+        if (!ownPage || !template || template.hasCursor) return;
+
+        const scope = getViewerScope();
+        const bottomCursor = extractBottomCursor(payload);
+        const initialIds = users.map(function (user) { return user.id; }).filter(Boolean);
+        const cleanTemplate = Object.assign({}, template, { hasCursor: false });
+        state.latestCapture = {
+            scope: scope,
+            template: cleanTemplate,
+            bottomCursor: bottomCursor,
+            initialUserIds: initialIds,
+            capturedAt: Date.now()
+        };
+
+        if (state.autoSync.status === 'running' && state.autoSync.scope === scope) {
+            return;
+        }
+
+        if (!shouldAutoSyncForScope(scope)) {
+            if (isOwnFollowingPage()) updateSummaryCounts();
+            return;
+        }
+
+        if (!users.length) {
+            if (isOwnFollowingPage()) updateSummaryCounts();
+            return;
+        }
+
+        if (!bottomCursor) {
+            setScopeSyncState(scope, Date.now(), initialIds.length);
+            flushSummarySave();
+            if (isOwnFollowingPage()) updateSummaryCounts();
+            return;
+        }
+
+        startAutoSyncFromState({
+            scope: scope,
+            capture: state.latestCapture,
+            startAfterFirstPage: true
+        });
+    }
+
+    function ingestPayload(payload, options) {
+        const users = collectUsers(payload);
+        if (!users.length) return [];
+
+        const opts = options || {};
+        let canRecord = false;
+        if (opts.fromAutoSync) {
+            syncSummaryScope();
+            const currentScope = getViewerScope();
+            canRecord = Boolean(opts.syncScope && (currentScope === opts.syncScope || currentScope === 'default'));
+        } else {
+            canRecord = isOwnFollowingPage();
+            if (canRecord) syncSummaryScope();
+        }
 
         users.forEach(function (user) {
             const previous = state.usersById.get(user.id) || {};
@@ -1380,27 +2288,39 @@
                     if (mutualAt !== undefined) rememberFirstFollowed(merged, merged.handle, mutualAt);
                 } else if (merged.followedBy === false) {
                     rememberFirstFollowed(merged, merged.handle);
+                    enrichUnfollowRecord(merged, merged.handle);
+                }
+                if (merged.handle && merged.following !== false
+                    && (typeof merged.followedBy === 'boolean' || typeof merged.isBlue === 'boolean')) {
+                    rememberSummaryAccount(merged.handle, merged.followedBy, merged.isBlue, merged.id);
                 }
                 mirrorUserToSummary(merged);
             }
         });
 
-        scheduleScan(20);
+        if (!opts.fromAutoSync || isOwnFollowingPage()) {
+            scheduleScan(20);
+        }
+        return users;
     }
 
     function patchFetch() {
         const originalFetch = pageWindow.fetch;
         if (typeof originalFetch !== 'function' || originalFetch.__xfiWrapped) return;
+        state.rawFetch = originalFetch;
 
-        const wrappedFetch = function (input) {
+        const wrappedFetch = function (input, init) {
             const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || '';
+            const capturedTemplate = isFollowingOperationUrl(url) ? captureFetchRequest(input, init, url) : null;
             const result = originalFetch.apply(pageWindow, arguments);
-            if (isFollowingOperationUrl(url)) {
+            if (capturedTemplate) {
                 try {
                     Promise.resolve(result).then(function (response) {
                         try {
                             if (response && response.ok !== false && typeof response.clone === 'function') {
-                                response.clone().json().then(ingestPayload).catch(function () {});
+                                response.clone().json().then(function (payload) {
+                                    handleCapturedFollowingResponse(capturedTemplate, payload);
+                                }).catch(function () {});
                             }
                         } catch (e) {}
                     }).catch(function () {});
@@ -1428,20 +2348,37 @@
         if (!XHR || !XHR.prototype || XHR.prototype.__xfiWrapped) return;
 
         const originalOpen = XHR.prototype.open;
+        const originalSetRequestHeader = XHR.prototype.setRequestHeader;
         const originalSend = XHR.prototype.send;
-        const urls = new WeakMap();
+        const requests = new WeakMap();
 
         XHR.prototype.open = function (method, url) {
             try {
-                urls.set(this, url);
+                requests.set(this, { method: method, url: url, headers: {} });
             } catch (e) {}
             return originalOpen.apply(this, arguments);
         };
 
-        XHR.prototype.send = function () {
+        if (typeof originalSetRequestHeader === 'function') {
+            XHR.prototype.setRequestHeader = function (name, value) {
+                try {
+                    const meta = requests.get(this);
+                    if (meta && name) meta.headers[String(name).toLowerCase()] = String(value);
+                } catch (e) {}
+                return originalSetRequestHeader.apply(this, arguments);
+            };
+        }
+
+        XHR.prototype.send = function (body) {
             try {
-                const url = urls.get(this);
-                if (isFollowingOperationUrl(url)) {
+                const meta = requests.get(this);
+                if (meta && isFollowingOperationUrl(meta.url)) {
+                    const capturedTemplate = buildFollowingTemplate(
+                        meta.method,
+                        meta.url,
+                        meta.headers,
+                        typeof body === 'string' ? body : null
+                    );
                     this.addEventListener('load', function () {
                         try {
                             let payload;
@@ -1450,7 +2387,7 @@
                             } else if (this.responseType === '' || this.responseType === 'text') {
                                 payload = JSON.parse(this.responseText);
                             }
-                            if (payload) ingestPayload(payload);
+                            if (payload) handleCapturedFollowingResponse(capturedTemplate, payload);
                         } catch (e) {}
                     }, { once: true });
                 }
@@ -1610,6 +2547,38 @@
         return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
     }
 
+    function formatDateTime(timestamp) {
+        const date = new Date(timestamp);
+        function pad(value) {
+            return String(value).padStart(2, '0');
+        }
+        return formatDate(timestamp) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds());
+    }
+
+    function formatUnfollowTime(timestamp, now) {
+        const current = new Date(typeof now === 'number' && isFinite(now) ? now : Date.now());
+        const date = new Date(timestamp);
+        function pad(value) {
+            return String(value).padStart(2, '0');
+        }
+        const hm = pad(date.getHours()) + ':' + pad(date.getMinutes());
+        if (date.toDateString() === current.toDateString()) return '今天 ' + hm;
+        const yesterday = new Date(current.getFullYear(), current.getMonth(), current.getDate() - 1);
+        if (date.toDateString() === yesterday.toDateString()) return '昨天 ' + hm;
+        return pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + ' ' + hm;
+    }
+
+    function formatRelativeSyncTime(timestamp, now) {
+        const current = typeof now === 'number' && isFinite(now) ? now : Date.now();
+        const diff = Math.max(0, current - timestamp);
+        const mins = Math.floor(diff / 60000);
+        if (mins < 1) return '刚刚';
+        if (mins < 60) return mins + ' 分钟前';
+        const hours = Math.floor(mins / 60);
+        if (hours < 24) return hours + ' 小时前';
+        return formatUnfollowTime(timestamp, current);
+    }
+
     function makePill(label, className, title) {
         const pill = document.createElement('span');
         pill.className = 'xfi-pill ' + className;
@@ -1763,6 +2732,7 @@
             followAt = rememberFirstFollowed(user, handle, recordAt);
         } else if (followedBy === false) {
             followAt = rememberFirstFollowed(user, handle);
+            enrichUnfollowRecord(user, handle);
         }
         rememberSummaryAccount(handle, followedBy, isBlue, user ? user.id : '');
         const signature = [user ? user.id : '', followedBy, isBlue, recordAt || '', followAt || '', new Date().toDateString()].join('|');
@@ -1782,7 +2752,7 @@
         head.className = 'xfi-summary-head';
         const title = document.createElement('span');
         title.className = 'xfi-summary-title';
-        title.textContent = 'Following 列表标记 · v0.3.0';
+        title.textContent = 'Following 列表标记 · v0.5.0';
         const count = document.createElement('span');
         count.className = 'xfi-summary-count';
         head.appendChild(title);
@@ -1793,12 +2763,39 @@
         unfollows.textContent = '过去 24 小时取关：0 人';
         unfollows.title = '只统计脚本曾确认互关、之后再次在 Following 列表看到时已不再回关你的账号；取关时间以脚本发现的时间为准。';
 
+        const unfollowList = document.createElement('ul');
+        unfollowList.className = 'xfi-unfollow-list';
+        unfollowList.hidden = true;
+
+        const syncBar = document.createElement('div');
+        syncBar.className = 'xfi-summary-sync';
+        const syncText = document.createElement('span');
+        syncText.className = 'xfi-sync-text';
+        const syncBtn = document.createElement('button');
+        syncBtn.type = 'button';
+        syncBtn.className = 'xfi-sync-btn';
+        syncBtn.hidden = true;
+        syncBtn.addEventListener('click', function () {
+            const action = syncBtn.dataset.xfiSyncAction || '';
+            if (action === 'pause') {
+                stopAutoSync('paused', 'user', '');
+            } else if (action === 'resume') {
+                resumeAutoSync();
+            } else if (action === 'restart') {
+                startAutoSyncFromState({ scope: getViewerScope() });
+            }
+        });
+        syncBar.appendChild(syncText);
+        syncBar.appendChild(syncBtn);
+
         const note = document.createElement('div');
         note.className = 'xfi-summary-note';
         note.textContent = '数字按账号去重，并保存在当前浏览器；刷新或重新打开后仍会保留，新看到的账号会继续累计。互关账号显示首次互关时间，未回关账号显示首次关注时间；时长从脚本首次发现时开始记录，不是 X 的真实关注时间。若列表没有出现高亮，请刷新页面重新读取。';
 
         summary.appendChild(head);
         summary.appendChild(unfollows);
+        summary.appendChild(unfollowList);
+        summary.appendChild(syncBar);
         summary.appendChild(note);
         const tools = document.createElement('div');
         tools.className = 'xfi-summary-tools';
@@ -1855,12 +2852,136 @@
             ? '已标记 ' + total + ' 人：未回关 ' + nonMutual + ' · 无蓝V ' + noBlue + ' · 互关 ' + mutual
             : '当前列表还没有可标记的账号';
         if (count.textContent !== label) count.textContent = label;
+        const recentUnfollows = getRecentUnfollows();
         const unfollowLine = summary.querySelector('.xfi-summary-unfollows');
         if (unfollowLine) {
-            const recentUnfollows = countRecentUnfollows();
-            const unfollowLabel = '过去 24 小时取关：' + recentUnfollows + ' 人';
+            const unfollowLabel = '过去 24 小时取关：' + recentUnfollows.length + ' 人';
             if (unfollowLine.textContent !== unfollowLabel) unfollowLine.textContent = unfollowLabel;
-            unfollowLine.classList.toggle('xfi-summary-unfollows-active', recentUnfollows > 0);
+            unfollowLine.classList.toggle('xfi-summary-unfollows-active', recentUnfollows.length > 0);
+        }
+        const unfollowList = summary.querySelector('.xfi-unfollow-list');
+        if (unfollowList) {
+            const now = Date.now();
+            const todayKey = new Date(now).toDateString();
+            const listSignature = todayKey + '||' + recentUnfollows.map(function (item) {
+                return [item.key, item.at, item.handle, item.name, item.url].join(':');
+            }).join('|');
+            if (unfollowList.dataset.xfiSignature !== listSignature) {
+                unfollowList.dataset.xfiSignature = listSignature;
+                unfollowList.textContent = '';
+                unfollowList.hidden = recentUnfollows.length === 0;
+                recentUnfollows.forEach(function (item) {
+                    const row = document.createElement('li');
+                    row.className = 'xfi-unfollow-item';
+
+                    const link = document.createElement(item.url ? 'a' : 'span');
+                    link.className = 'xfi-unfollow-link';
+                    if (item.url) {
+                        link.href = item.url;
+                        link.target = '_blank';
+                        link.rel = 'noopener noreferrer';
+                        link.title = '在新标签页打开主页并手动取关';
+                    }
+
+                    const hasDistinctName = item.name
+                        && item.handle
+                        && item.name.toLowerCase() !== item.handle.toLowerCase()
+                        && item.name !== '@' + item.handle;
+                    if (hasDistinctName) {
+                        const nameSpan = document.createElement('span');
+                        nameSpan.className = 'xfi-unfollow-name';
+                        nameSpan.textContent = item.name;
+                        link.appendChild(nameSpan);
+                    }
+
+                    const handleSpan = document.createElement('span');
+                    handleSpan.className = 'xfi-unfollow-handle';
+                    handleSpan.textContent = item.handle ? '@' + item.handle : '用户 ' + item.userId;
+                    link.appendChild(handleSpan);
+
+                    const actions = document.createElement('span');
+                    actions.className = 'xfi-unfollow-actions';
+
+                    const timeSpan = document.createElement('span');
+                    timeSpan.className = 'xfi-unfollow-time';
+                    timeSpan.textContent = formatUnfollowTime(item.at, now);
+                    timeSpan.title = '发现取关时间：' + formatDateTime(item.at);
+                    actions.appendChild(timeSpan);
+
+                    const dismiss = document.createElement('button');
+                    dismiss.type = 'button';
+                    dismiss.className = 'xfi-unfollow-dismiss';
+                    dismiss.textContent = '×';
+                    dismiss.title = '从取关名单中移除';
+                    dismiss.setAttribute('aria-label', '从取关名单中移除 ' + (item.handle ? '@' + item.handle : item.userId));
+                    dismiss.addEventListener('click', function () {
+                        dismissUnfollowRecord(item.key);
+                        updateSummaryCounts();
+                    });
+                    actions.appendChild(dismiss);
+
+                    row.appendChild(link);
+                    row.appendChild(actions);
+                    unfollowList.appendChild(row);
+                });
+            }
+        }
+        const syncBar = summary.querySelector('.xfi-summary-sync');
+        if (syncBar) {
+            const syncText = syncBar.querySelector('.xfi-sync-text');
+            const syncBtn = syncBar.querySelector('.xfi-sync-btn');
+            const scope = getViewerScope();
+            const job = state.autoSync;
+            const savedSync = state.syncStates[scope];
+            let barState = 'idle';
+            let text = '';
+            let btnLabel = '';
+            let btnAction = '';
+
+            if (job.status === 'running' && job.scope === scope) {
+                barState = 'running';
+                text = '后台全量同步中：第 ' + Math.max(1, job.pagesFetched) + ' 页 · 已查 '
+                    + job.checkedIds.size + ' 人（切去 X 其他页也会继续）';
+                btnLabel = '暂停';
+                btnAction = 'pause';
+            } else if (job.status === 'paused' && job.scope === scope) {
+                barState = 'paused';
+                text = (job.errorMessage ? job.errorMessage + '：' : '后台同步已暂停：')
+                    + '已查 ' + job.checkedIds.size + ' 人';
+                btnLabel = '继续';
+                btnAction = 'resume';
+            } else if (job.status === 'error' && (!job.scope || job.scope === scope)) {
+                barState = 'error';
+                text = (job.errorMessage || '后台同步中断')
+                    + (job.checkedIds.size ? '（已查 ' + job.checkedIds.size + ' 人）' : '');
+                if (job.nextCursor) {
+                    btnLabel = '重试';
+                    btnAction = 'resume';
+                } else if ((state.latestCapture && state.latestCapture.scope === scope) || job.template) {
+                    btnLabel = '重试';
+                    btnAction = 'restart';
+                }
+            } else if (savedSync && savedSync.lastFullSyncAt) {
+                barState = 'done';
+                text = '上次全量检查：' + formatRelativeSyncTime(savedSync.lastFullSyncAt)
+                    + '（共 ' + savedSync.lastCheckedCount + ' 人 · 每 24 小时自动检查一次）';
+                if (state.latestCapture && state.latestCapture.scope === scope) {
+                    btnLabel = '立即同步';
+                    btnAction = 'restart';
+                }
+            } else {
+                barState = 'idle';
+                text = '等待捕获首页列表后自动后台全量检查…';
+            }
+
+            if (syncBar.dataset.state !== barState) syncBar.dataset.state = barState;
+            if (syncText && syncText.textContent !== text) syncText.textContent = text;
+            if (syncBtn) {
+                const hideBtn = !btnLabel;
+                if (syncBtn.hidden !== hideBtn) syncBtn.hidden = hideBtn;
+                if (syncBtn.textContent !== btnLabel) syncBtn.textContent = btnLabel;
+                if ((syncBtn.dataset.xfiSyncAction || '') !== btnAction) syncBtn.dataset.xfiSyncAction = btnAction;
+            }
         }
         const debug = summary.querySelector('.xfi-summary-debug');
         if (debug) {
@@ -1974,6 +3095,8 @@
             GM_registerMenuCommand('X Following Insights：清除已保存的已标记账号', function () {
                 if (!pageWindow.confirm('确定清除本地保存的已标记账号统计吗？清除后会从当前列表重新累计。')) return;
                 state.summaryAccounts.clear();
+                const scope = getViewerScope();
+                if (scope) setScopeSyncState(scope, 0, 0);
                 flushSummarySave();
                 updateSummaryCounts();
                 scheduleScan(0);
