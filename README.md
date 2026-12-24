@@ -66,6 +66,25 @@ X 的接口既不提供「对方从什么时候开始关注我」，也不提供
 - 24 小时自动后台检查状态按当前 X 账号保存在本机；在脚本菜单点击「X Following Insights：清除已保存的已标记账号」时也会顺带重置上次全量检查时间。
 - 扫描到账号行但没有生成任何标记数据、或脚本异常时，列表顶部会显示一行「诊断」信息；正常显示时它自动隐藏。
 
+## UI Feedback Picker
+
+[UI Feedback Picker](ui-feedback-picker.user.js) 是一个开发用的小脚本：在任意网页上点选元素，自动整理出唯一的 CSS 选择器、尺寸/位置、文本、HTML 片段和计算样式，再附上一句「想怎么改」的备注，生成可粘贴给 AI 的 Markdown 或 JSON 批注。它不修改页面、不上传数据，也不保存记录，只把当前快照写入剪贴板。适合开发 userscript 时对 AI 描述「把这个改成跟那个一样」这类 UI 修改。
+
+### 安装与使用
+
+1. 在 Tampermonkey 或 Violentmonkey 中安装 [ui-feedback-picker.user.js](ui-feedback-picker.user.js)。脚本匹配 `http://` 和 `https://` 页面；启动前不创建界面，只监听快捷键和脚本菜单。
+2. 打开要修改的页面，按 `Alt+Shift+P`（或点 Tampermonkey 菜单里的「UI 批注器：开始选取（Alt+Shift+P）」）：鼠标移到元素上会高亮并显示尺寸，左键点击确定目标；按 `Esc` 取消。
+3. 面板出现后，可以点参照栏的「选择」再挑一个元素作为对照（例如另一个间距正确的按钮），面板会显示「与参照不同的样式」。在「想怎么改？」里写清期望，例如「和参照左对齐，padding 改成一样」。
+4. 点「复制批注」（或 `Ctrl+Enter`）得到带备注、唯一选择器、HTML、计算样式和与参照差异的 Markdown；点「复制 JSON」得到完整结构化快照（含页面 URL、视口、滚动位置和采集时间）。把它们和截图一起贴给 AI。
+5. 改完源码后刷新页面检查效果；要再选别的元素，可点目标那一行的「重选」，或者按 `Esc` 关闭后重新按快捷键。
+
+### 注意
+
+- 这是开发工具：`Alt+Shift+P` 在个别网站可能和页面快捷键冲突，冲突时从 Tampermonkey 菜单启动。
+- 只记录当前选中的元素和参照；如果目标或参照在复制前从页面移除，会提示重选。它不截图、不写文件、不改页面，批注只留在剪贴板里。
+- 选择器优先使用唯一且稳定的 `data-testid` / `data-*` 属性，其次 `id`、`aria-label`、`class` 和 `:nth-of-type` 路径；页面结构改动后不保证选择器仍有效。页面自己的 Shadow DOM 内的元素暂不支持。
+- Tampermonkey 是浏览器扩展，需要在 Chrome 或 Edge 等普通浏览器中运行；Electron 内置网页视图（例如 DSH 右侧栏的 `<webview>`）不会加载它。页面在 iframe 里时，批注会标明「iframe 内」。
+
 ---
 
 ### File List
@@ -75,6 +94,7 @@ X 的接口既不提供「对方从什么时候开始关注我」，也不提供
 - search-engine-enhancement.user.js
 - simplified-youdao.user.js
 - the-black-zhihu.user.js
+- ui-feedback-picker.user.js
 - vocabulary.user.js
 - vscode/
 - weread-portrait.user.js
