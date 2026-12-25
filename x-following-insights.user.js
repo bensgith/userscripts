@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Following Insights
 // @namespace    https://github.com/bensgith/userscripts
-// @version      0.5.0
-// @description  在 X 的 Following 列表里用颜色标出未回关和无蓝V的账号，支持每 24 小时自动后台全量检查（切页不中断），显示首次互关 / 首次关注时间、过去 24 小时取关人数与取关名单链接，并支持本地 JSON / WebDAV 备份恢复。
+// @version      0.5.1
+// @description  在 X 的 Following 列表里用颜色标出未回关和无蓝V的账号，支持每 24 小时在任意 X 页面自动后台静默检查取关与关注状态，显示首次互关 / 首次关注时间、过去 24 小时取关人数与取关名单链接，并支持本地 JSON / WebDAV 备份恢复。
 // @author       Benjamin L
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -25,18 +25,27 @@
     const UNFOLLOW_STORAGE_KEY = 'xFollowingInsights.unfollowed.v1';
     const SUMMARY_STORAGE_KEY = 'xFollowingInsights.markedAccounts.v1';
     const SYNC_STORAGE_KEY = 'xFollowingInsights.syncState.v1';
+    const SYNC_TEMPLATE_STORAGE_KEY = 'xFollowingInsights.syncTemplates.v1';
+    const SYNC_LOCK_STORAGE_KEY = 'xFollowingInsights.syncLock.v1';
     const DAV_CONFIG_KEY = 'xFollowingInsights.webdav.v1';
     const BACKUP_APP = 'x-following-insights';
     const BACKUP_SCHEMA = 5;
     const DAV_FILENAME = 'x-following-insights-backup.json';
     const DAY = 24 * 60 * 60 * 1000;
     const SYNC_COOLDOWN_MS = DAY;
+    const SYNC_ERROR_BACKOFF_MS = 30 * 60 * 1000;
+    const SYNC_LOCK_TTL_MS = 45000;
+    const SYNC_LOCK_CONFIRM_MS = 80;
+    const BACKGROUND_BOOT_DELAY_MS = 3500;
+    const BACKGROUND_CHECK_INTERVAL_MS = 60 * 1000;
+    const CROSS_TAB_REFRESH_INTERVAL_MS = 5000;
     const AUTO_SYNC_MIN_DELAY_MS = 1200;
     const AUTO_SYNC_MAX_DELAY_MS = 1800;
     const AUTO_SYNC_MAX_PAGES = 300;
     const AUTO_SYNC_PREFERRED_COUNT = 50;
     const ROUTE_POLL_MS = 1000;
     const SUMMARY_SAVE_DELAY = 300;
+    const TAB_ID = Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);
 
     // Paths that look like /<handle> but are X navigation routes, not profiles.
     const RESERVED_HANDLES = new Set([
@@ -469,6 +478,9 @@
         syncStates: loadSyncStates(),
         rawFetch: null,
         latestCapture: null,
+        autoSyncStarting: false,
+        lastBackgroundCheckAt: 0,
+        lastCrossTabRefreshAt: 0,
         autoSync: {
             runId: 0,
             scope: '',
@@ -606,11 +618,18 @@
         const lastCheckedCount = typeof raw.lastCheckedCount === 'number' && isFinite(raw.lastCheckedCount) && raw.lastCheckedCount >= 0
             ? Math.floor(raw.lastCheckedCount)
             : 0;
-        if (!lastFullSyncAt) return null;
-        return {
+        const retryAfterAt = typeof raw.retryAfterAt === 'number' && isFinite(raw.retryAfterAt) && raw.retryAfterAt > 0
+            ? raw.retryAfterAt
+            : 0;
+        const needsTemplateRefresh = raw.needsTemplateRefresh === true;
+        if (!lastFullSyncAt && !retryAfterAt && !needsTemplateRefresh) return null;
+        const clean = {
             lastFullSyncAt: lastFullSyncAt,
             lastCheckedCount: lastCheckedCount
         };
+        if (retryAfterAt) clean.retryAfterAt = retryAfterAt;
+        if (needsTemplateRefresh) clean.needsTemplateRefresh = true;
+        return clean;
     }
 
     function loadSyncStates() {
@@ -631,15 +650,189 @@
 
     function setScopeSyncState(scope, lastFullSyncAt, lastCheckedCount) {
         if (!scope) return;
+        const latest = loadSyncStates();
         if (!lastFullSyncAt) {
-            delete state.syncStates[scope];
+            delete latest[scope];
         } else {
-            state.syncStates[scope] = {
+            latest[scope] = {
                 lastFullSyncAt: lastFullSyncAt,
                 lastCheckedCount: Math.max(0, Math.floor(lastCheckedCount || 0))
             };
         }
+        state.syncStates = latest;
         saveSyncStates(state.syncStates);
+    }
+
+    function setScopeSyncMeta(scope, patch) {
+        if (!scope || !patch || typeof patch !== 'object') return;
+        const latest = loadSyncStates();
+        const prev = latest[scope] || { lastFullSyncAt: 0, lastCheckedCount: 0 };
+        const merged = {
+            lastFullSyncAt: prev.lastFullSyncAt || 0,
+            lastCheckedCount: prev.lastCheckedCount || 0
+        };
+        if (Object.prototype.hasOwnProperty.call(patch, 'retryAfterAt')) {
+            if (patch.retryAfterAt > 0) merged.retryAfterAt = patch.retryAfterAt;
+        } else if (prev.retryAfterAt) {
+            merged.retryAfterAt = prev.retryAfterAt;
+        }
+        if (Object.prototype.hasOwnProperty.call(patch, 'needsTemplateRefresh')) {
+            if (patch.needsTemplateRefresh) merged.needsTemplateRefresh = true;
+        } else if (prev.needsTemplateRefresh) {
+            merged.needsTemplateRefresh = true;
+        }
+        if (!merged.lastFullSyncAt && !merged.retryAfterAt && !merged.needsTemplateRefresh) {
+            delete latest[scope];
+        } else {
+            latest[scope] = merged;
+        }
+        state.syncStates = latest;
+        saveSyncStates(state.syncStates);
+    }
+
+    function stripSensitiveTemplateHeaders(headers) {
+        const clean = cloneHeadersObject(headers, {});
+        delete clean.host;
+        delete clean['content-length'];
+        delete clean.cookie;
+        delete clean.origin;
+        delete clean.referer;
+        delete clean['user-agent'];
+        delete clean['x-csrf-token'];
+        delete clean['x-client-transaction-id'];
+        return clean;
+    }
+
+    function sanitizePersistedTemplate(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        if (typeof raw.url !== 'string' || !raw.url) return null;
+        const parsed = parseFollowingUrlInfo(raw.url);
+        if (!parsed) return null;
+        const method = String(raw.method || 'GET').toUpperCase();
+        if (method !== 'GET' && method !== 'POST') return null;
+        const count = Number(raw.originalCount);
+        return {
+            method: method,
+            url: parsed.href,
+            headers: stripSensitiveTemplateHeaders(raw.headers),
+            body: typeof raw.body === 'string' ? raw.body : null,
+            hasCursor: false,
+            originalCount: isFinite(count) && count > 0 ? Math.floor(count) : 20,
+            savedAt: typeof raw.savedAt === 'number' && isFinite(raw.savedAt) && raw.savedAt > 0 ? raw.savedAt : Date.now()
+        };
+    }
+
+    function loadSyncTemplates() {
+        const raw = storageGet(SYNC_TEMPLATE_STORAGE_KEY, {});
+        const clean = {};
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
+        Object.keys(raw).forEach(function (scope) {
+            if (!scope || scope === '__proto__' || scope === 'constructor' || scope === 'prototype' || scope === 'default') return;
+            const entry = sanitizePersistedTemplate(raw[scope]);
+            if (entry) clean[scope] = entry;
+        });
+        return clean;
+    }
+
+    function getScopeSyncTemplate(scope) {
+        if (!scope || scope === 'default') return null;
+        const all = loadSyncTemplates();
+        return all[scope] || null;
+    }
+
+    function setScopeSyncTemplate(scope, template) {
+        if (!scope || scope === 'default') return;
+        const all = loadSyncTemplates();
+        if (!template) {
+            delete all[scope];
+        } else {
+            const clean = sanitizePersistedTemplate(Object.assign({}, template, { savedAt: Date.now() }));
+            if (!clean) return;
+            all[scope] = clean;
+        }
+        storageSet(SYNC_TEMPLATE_STORAGE_KEY, all);
+    }
+
+    function loadActiveSyncLocks(now) {
+        const current = typeof now === 'number' && isFinite(now) ? now : Date.now();
+        const raw = storageGet(SYNC_LOCK_STORAGE_KEY, {});
+        const clean = {};
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
+        Object.keys(raw).forEach(function (scope) {
+            if (!scope || scope === '__proto__' || scope === 'constructor' || scope === 'prototype' || scope === 'default') return;
+            const entry = raw[scope];
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+            if (typeof entry.owner !== 'string' || !entry.owner) return;
+            if (typeof entry.expiresAt !== 'number' || !isFinite(entry.expiresAt) || entry.expiresAt <= current) return;
+            clean[scope] = {
+                owner: entry.owner,
+                updatedAt: typeof entry.updatedAt === 'number' && isFinite(entry.updatedAt) ? entry.updatedAt : current,
+                expiresAt: entry.expiresAt
+            };
+        });
+        return clean;
+    }
+
+    function isSyncLockHeldByOther(scope, now) {
+        if (!scope || scope === 'default') return false;
+        const current = typeof now === 'number' && isFinite(now) ? now : Date.now();
+        const locks = loadActiveSyncLocks(current);
+        const entry = locks[scope];
+        return Boolean(entry && entry.owner !== TAB_ID && entry.expiresAt > current);
+    }
+
+    function claimSyncLock(scope, now) {
+        if (!scope || scope === 'default') return false;
+        const current = typeof now === 'number' && isFinite(now) ? now : Date.now();
+        const locks = loadActiveSyncLocks(current);
+        locks[scope] = {
+            owner: TAB_ID,
+            updatedAt: current,
+            expiresAt: current + SYNC_LOCK_TTL_MS
+        };
+        storageSet(SYNC_LOCK_STORAGE_KEY, locks);
+        return true;
+    }
+
+    function renewSyncLock(scope) {
+        if (!scope || scope === 'default') return true;
+        const now = Date.now();
+        const locks = loadActiveSyncLocks(now);
+        const entry = locks[scope];
+        if (entry && entry.owner !== TAB_ID) return false;
+        locks[scope] = {
+            owner: TAB_ID,
+            updatedAt: now,
+            expiresAt: now + SYNC_LOCK_TTL_MS
+        };
+        storageSet(SYNC_LOCK_STORAGE_KEY, locks);
+        return true;
+    }
+
+    function releaseSyncLock(scope) {
+        if (!scope || scope === 'default') return;
+        const locks = loadActiveSyncLocks(Date.now());
+        if (locks[scope] && locks[scope].owner === TAB_ID) {
+            delete locks[scope];
+            storageSet(SYNC_LOCK_STORAGE_KEY, locks);
+        }
+    }
+
+    function acquireSyncLock(scope, force) {
+        if (!scope || scope === 'default') return Promise.resolve(false);
+        const now = Date.now();
+        if (!force && isSyncLockHeldByOther(scope, now)) {
+            return Promise.resolve(false);
+        }
+        claimSyncLock(scope, now);
+        return new Promise(function (resolve) {
+            setTimeout(function () {
+                const checkNow = Date.now();
+                const locks = loadActiveSyncLocks(checkNow);
+                const entry = locks[scope];
+                resolve(Boolean(entry && entry.owner === TAB_ID && entry.expiresAt > checkNow));
+            }, SYNC_LOCK_CONFIRM_MS);
+        });
     }
 
     function sanitizeSummaryBucket(raw) {
@@ -1368,7 +1561,7 @@
             const match = document.cookie.match(/(?:^|;\s*)twid=([^;]+)/);
             if (!match) return '';
             const value = safeDecode(match[1]);
-            const id = value.match(/(?:^|[&])u=(\d+)/);
+            const id = value.match(/(?:^|[&"])u=(\d+)/);
             if (id) return id[1];
             if (/^\d+$/.test(value)) return value;
         } catch (e) {}
@@ -1383,6 +1576,16 @@
         const owner = getPathOwner();
         if (owner) return 'handle:' + owner.toLowerCase();
         return 'default';
+    }
+
+    // Unlike getViewerScope(), never treat an arbitrary profile path owner as
+    // the logged-in user when scheduling background sync off /following.
+    function getAuthenticatedViewerScope() {
+        const id = readTwid();
+        if (id) return 'id:' + id;
+        const nav = getNavViewerHandle();
+        if (nav) return 'handle:' + nav.toLowerCase();
+        return '';
     }
 
     function recordKey(userId) {
@@ -1882,10 +2085,8 @@
         delete clean.origin;
         delete clean.referer;
         delete clean['user-agent'];
-        if (!clean['x-csrf-token']) {
-            const ct0 = readCookieValue('ct0');
-            if (ct0) clean['x-csrf-token'] = ct0;
-        }
+        const ct0 = readCookieValue('ct0');
+        if (ct0) clean['x-csrf-token'] = ct0;
         return clean;
     }
 
@@ -1955,6 +2156,52 @@
         return current - entry.lastFullSyncAt >= SYNC_COOLDOWN_MS;
     }
 
+    function shouldBackgroundAutoSyncForScope(scope, now) {
+        if (!scope || scope === 'default') return false;
+        const current = typeof now === 'number' && isFinite(now) ? now : Date.now();
+        if (!shouldAutoSyncForScope(scope, current)) return false;
+        const entry = state.syncStates[scope];
+        if (entry && entry.needsTemplateRefresh) return false;
+        if (entry && entry.retryAfterAt && current < entry.retryAfterAt) return false;
+        return true;
+    }
+
+    function reloadPersistedStateForScope(scope) {
+        state.records = loadRecords();
+        state.followRecords = loadFollowRecords();
+        state.unfollowRecords = loadUnfollowRecords();
+        state.syncStates = loadSyncStates();
+        if (scope) {
+            state.summaryScope = scope;
+            state.summaryAccounts = loadSummaryAccounts(scope);
+        }
+    }
+
+    function refreshCrossTabStateIfUpdated(scope) {
+        if (!scope || scope === 'default') return false;
+        if (state.autoSync.status === 'running') return false;
+        const latestStates = loadSyncStates();
+        const prevEntry = state.syncStates[scope];
+        const nextEntry = latestStates[scope];
+        const prevAt = prevEntry && prevEntry.lastFullSyncAt ? prevEntry.lastFullSyncAt : 0;
+        const nextAt = nextEntry && nextEntry.lastFullSyncAt ? nextEntry.lastFullSyncAt : 0;
+        if (nextAt > prevAt) {
+            state.records = loadRecords();
+            state.followRecords = loadFollowRecords();
+            state.unfollowRecords = loadUnfollowRecords();
+            state.syncStates = latestStates;
+            state.summaryScope = scope;
+            state.summaryAccounts = loadSummaryAccounts(scope);
+            if (isOwnFollowingPage()) scheduleScan(0);
+            return true;
+        }
+        if (JSON.stringify(prevEntry || null) !== JSON.stringify(nextEntry || null)) {
+            state.syncStates = latestStates;
+            if (isOwnFollowingPage() && document.querySelector('.xfi-summary')) updateSummaryCounts();
+        }
+        return false;
+    }
+
     function clearAutoSyncTimer() {
         if (state.autoSync.timerId !== null) {
             clearTimeout(state.autoSync.timerId);
@@ -1972,12 +2219,14 @@
         }
     }
 
-    function stopAutoSync(nextStatus, reason, message) {
+    function stopAutoSync(nextStatus, reason, message, keepLock) {
+        const activeScope = state.autoSync.scope;
         state.autoSync.runId++;
         abortAutoSyncController();
         state.autoSync.status = nextStatus || 'idle';
         state.autoSync.pauseReason = reason || '';
         state.autoSync.errorMessage = message || '';
+        if (!keepLock && activeScope) releaseSyncLock(activeScope);
         if (isOwnFollowingPage()) updateSummaryCounts();
     }
 
@@ -2022,6 +2271,7 @@
         const totalChecked = job.checkedIds.size;
         setScopeSyncState(job.scope, finishedAt, totalChecked);
         flushSummarySave();
+        releaseSyncLock(job.scope);
         if (isOwnFollowingPage()) {
             updateSummaryCounts();
             scheduleScan(0);
@@ -2059,6 +2309,11 @@
                 } catch (e) {
                     return;
                 }
+                if (job.runId !== runId || job.status !== 'running') return;
+                if (!renewSyncLock(job.scope)) {
+                    stopAutoSync('idle', '', '', true);
+                    return;
+                }
             }
             if (job.runId !== runId || job.status !== 'running') return;
 
@@ -2084,6 +2339,7 @@
                 response = await fetchFn.call(pageWindow, nextUrl, reqInit);
             } catch (err) {
                 if (job.runId !== runId || (signal && signal.aborted)) return;
+                setScopeSyncMeta(job.scope, { retryAfterAt: Date.now() + SYNC_ERROR_BACKOFF_MS });
                 stopAutoSync('error', 'network', '网络请求失败，可点击重试');
                 return;
             }
@@ -2095,15 +2351,18 @@
                 continue;
             }
             if (response && response.status === 429) {
+                setScopeSyncMeta(job.scope, { retryAfterAt: Date.now() + SYNC_ERROR_BACKOFF_MS });
                 stopAutoSync('paused', 'ratelimit', '遇到 X 频控 (429)，已保留断点');
                 return;
             }
             if (response && (response.status === 401 || response.status === 403 || response.status === 404)) {
+                setScopeSyncMeta(job.scope, { needsTemplateRefresh: true });
                 stopAutoSync('error', 'blocked', '后台续拉被 X 拒绝 (HTTP ' + response.status + ')，请手动向下滚动');
                 return;
             }
             if (!response || response.ok === false) {
                 const code = response && response.status ? response.status : '未知';
+                setScopeSyncMeta(job.scope, { retryAfterAt: Date.now() + SYNC_ERROR_BACKOFF_MS });
                 stopAutoSync('error', 'http', '请求失败 (HTTP ' + code + ')');
                 return;
             }
@@ -2146,10 +2405,22 @@
         const capture = opts.capture || state.latestCapture;
         const scope = opts.scope || (capture && capture.scope) || getViewerScope();
         if (!scope) return false;
-        const template = opts.template || (capture && capture.template);
+        const capturedTemplate = capture && capture.scope === scope ? capture.template : null;
+        const template = opts.template || capturedTemplate || getScopeSyncTemplate(scope);
         if (!template) {
             stopAutoSync('error', 'template', '尚未捕获列表请求，请刷新一次页面');
             return false;
+        }
+        if (opts.reloadFromStorage) {
+            reloadPersistedStateForScope(scope);
+        } else {
+            syncSummaryScope();
+        }
+        if (opts.manual || !opts.lockAcquired) {
+            claimSyncLock(scope, Date.now());
+        }
+        if (opts.manual) {
+            setScopeSyncMeta(scope, { retryAfterAt: 0, needsTemplateRefresh: false });
         }
 
         abortAutoSyncController();
@@ -2190,12 +2461,13 @@
         const job = state.autoSync;
         if (job.status !== 'paused' && job.status !== 'error') return false;
         if (!job.nextCursor) {
-            return startAutoSyncFromState({ scope: job.scope || getViewerScope(), template: job.template });
+            return startAutoSyncFromState({ scope: job.scope || getViewerScope(), template: job.template, manual: true });
         }
         return startAutoSyncFromState({
             scope: job.scope,
             template: job.template,
             resume: true,
+            manual: true,
             nextCursor: job.nextCursor,
             pagesFetched: job.pagesFetched,
             checkedIds: job.checkedIds,
@@ -2219,6 +2491,11 @@
             initialUserIds: initialIds,
             capturedAt: Date.now()
         };
+        if (scope && scope !== 'default') {
+            setScopeSyncTemplate(scope, cleanTemplate);
+            setScopeSyncMeta(scope, { retryAfterAt: 0, needsTemplateRefresh: false });
+        }
+        state.syncStates = loadSyncStates();
 
         if (state.autoSync.status === 'running' && state.autoSync.scope === scope) {
             return;
@@ -2230,6 +2507,11 @@
         }
 
         if (!users.length) {
+            if (isOwnFollowingPage()) updateSummaryCounts();
+            return;
+        }
+
+        if (isSyncLockHeldByOther(scope)) {
             if (isOwnFollowingPage()) updateSummaryCounts();
             return;
         }
@@ -2246,6 +2528,55 @@
             capture: state.latestCapture,
             startAfterFirstPage: true
         });
+    }
+
+    async function maybeRunBackgroundSync() {
+        if (state.autoSyncStarting || state.autoSync.status === 'running') return false;
+        // On own /following page, let X's own initial timeline response drive
+        // sync when available; still allow background template sync if 3.5+s
+        // passed without a capture (e.g. cached SPA navigation).
+        if (isOwnFollowingPage() && state.latestCapture) return false;
+
+        const scope = getAuthenticatedViewerScope();
+        if (!scope) return false;
+
+        state.syncStates = loadSyncStates();
+        if (!shouldBackgroundAutoSyncForScope(scope)) return false;
+
+        const template = getScopeSyncTemplate(scope);
+        if (!template) return false;
+        if (isSyncLockHeldByOther(scope)) return false;
+
+        state.autoSyncStarting = true;
+        let acquired = false;
+        try {
+            acquired = await acquireSyncLock(scope, false);
+            if (!acquired) return false;
+            if (state.autoSync.status === 'running') {
+                releaseSyncLock(scope);
+                return false;
+            }
+            const freshScope = getAuthenticatedViewerScope();
+            if (!freshScope || freshScope !== scope) {
+                releaseSyncLock(scope);
+                return false;
+            }
+            state.syncStates = loadSyncStates();
+            if (!shouldBackgroundAutoSyncForScope(scope)) {
+                releaseSyncLock(scope);
+                return false;
+            }
+            const started = startAutoSyncFromState({
+                scope: scope,
+                template: template,
+                reloadFromStorage: true,
+                lockAcquired: true
+            });
+            if (!started) releaseSyncLock(scope);
+            return started;
+        } finally {
+            state.autoSyncStarting = false;
+        }
     }
 
     function ingestPayload(payload, options) {
@@ -2752,7 +3083,7 @@
         head.className = 'xfi-summary-head';
         const title = document.createElement('span');
         title.className = 'xfi-summary-title';
-        title.textContent = 'Following 列表标记 · v0.5.0';
+        title.textContent = 'Following 列表标记 · v0.5.1';
         const count = document.createElement('span');
         count.className = 'xfi-summary-count';
         head.appendChild(title);
@@ -2782,7 +3113,7 @@
             } else if (action === 'resume') {
                 resumeAutoSync();
             } else if (action === 'restart') {
-                startAutoSyncFromState({ scope: getViewerScope() });
+                startAutoSyncFromState({ scope: getViewerScope(), manual: true });
             }
         });
         syncBar.appendChild(syncText);
@@ -2944,6 +3275,9 @@
                     + job.checkedIds.size + ' 人（切去 X 其他页也会继续）';
                 btnLabel = '暂停';
                 btnAction = 'pause';
+            } else if (isSyncLockHeldByOther(scope)) {
+                barState = 'running';
+                text = '其他标签页正在后台全量同步中…';
             } else if (job.status === 'paused' && job.scope === scope) {
                 barState = 'paused';
                 text = (job.errorMessage ? job.errorMessage + '：' : '后台同步已暂停：')
@@ -2957,7 +3291,7 @@
                 if (job.nextCursor) {
                     btnLabel = '重试';
                     btnAction = 'resume';
-                } else if ((state.latestCapture && state.latestCapture.scope === scope) || job.template) {
+                } else if ((state.latestCapture && state.latestCapture.scope === scope) || job.template || getScopeSyncTemplate(scope)) {
                     btnLabel = '重试';
                     btnAction = 'restart';
                 }
@@ -2965,8 +3299,15 @@
                 barState = 'done';
                 text = '上次全量检查：' + formatRelativeSyncTime(savedSync.lastFullSyncAt)
                     + '（共 ' + savedSync.lastCheckedCount + ' 人 · 每 24 小时自动检查一次）';
-                if (state.latestCapture && state.latestCapture.scope === scope) {
+                if ((state.latestCapture && state.latestCapture.scope === scope) || getScopeSyncTemplate(scope)) {
                     btnLabel = '立即同步';
+                    btnAction = 'restart';
+                }
+            } else if (savedSync && savedSync.needsTemplateRefresh) {
+                barState = 'paused';
+                text = '后台同步模板已失效，请刷新 Following 页重新捕获';
+                if ((state.latestCapture && state.latestCapture.scope === scope) || getScopeSyncTemplate(scope)) {
+                    btnLabel = '重试';
                     btnAction = 'restart';
                 }
             } else {
@@ -3080,7 +3421,18 @@
             scheduleScan(0);
         }
         syncSummaryScope();
-        if (isOwnFollowingPage() && document.querySelector('.xfi-summary')) updateSummaryCounts();
+        const now = Date.now();
+        if (isOwnFollowingPage()) {
+            if (now - state.lastCrossTabRefreshAt >= CROSS_TAB_REFRESH_INTERVAL_MS) {
+                state.lastCrossTabRefreshAt = now;
+                refreshCrossTabStateIfUpdated(getViewerScope());
+            }
+            if (document.querySelector('.xfi-summary')) updateSummaryCounts();
+        }
+        if (now - state.lastBackgroundCheckAt >= BACKGROUND_CHECK_INTERVAL_MS) {
+            state.lastBackgroundCheckAt = now;
+            maybeRunBackgroundSync();
+        }
         const today = new Date().toDateString();
         if (today !== state.lastDay) {
             state.lastDay = today;
@@ -3132,6 +3484,22 @@
             .observe(document.documentElement || document, { childList: true, subtree: true });
         setInterval(routeTick, ROUTE_POLL_MS);
         scheduleScan(0);
+        setTimeout(function () {
+            state.lastBackgroundCheckAt = Date.now();
+            maybeRunBackgroundSync();
+        }, BACKGROUND_BOOT_DELAY_MS);
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible') {
+                refreshCrossTabStateIfUpdated(getViewerScope());
+                maybeRunBackgroundSync();
+            }
+        });
+        pageWindow.addEventListener('pagehide', function () {
+            if (state.autoSync.status === 'running' && state.autoSync.scope) {
+                flushSummarySave();
+                releaseSyncLock(state.autoSync.scope);
+            }
+        });
     }
 
     // Patch before X starts loading the Following timeline.
