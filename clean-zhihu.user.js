@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Clean ZhiHu
 // @namespace    https://github.com/bensgith/userscripts
-// @version      0.3.56
+// @version      0.3.57
 // @description  Remove annoying side bars, ads, etc. and apply dark theme on ZhiHu.
 // @author       Benjamin L.
 // @match        https://www.zhihu.com/*
@@ -198,6 +198,12 @@
             }
             [data-clean-zhihu-nav-notify] > div {
                 background-color: transparent !important;
+            }
+            [data-clean-zhihu-actionbtn] {
+                /* v0.3.57（批注：分享/⋯ 按钮底色设为 layer-1）：无稳定类名，
+               JS 按「分享」文案、More/Ellipsis 图标或「更多」aria 打标（见
+               tagActionRowButtons）。 */
+                background-color: var(--dsh-bg-layer-1) !important;
             }
             [data-clean-zhihu-nav-notify]:hover,
             [data-clean-zhihu-nav-notify]:focus {
@@ -793,6 +799,23 @@
         } catch (e) { /* 入口变化时忽略 */ }
     }
 
+    function tagActionRowButtons(card) {
+        // v0.3.57：给卡片动作区的「分享」与「⋯」按钮打标，底色交给 CSS。
+        for (const b of card.querySelectorAll('button')) {
+            if (b.hasAttribute('data-clean-zhihu-actionbtn')) continue;
+            const t = (b.textContent || '').replace(/\s+/g, '');
+            let hit = t.indexOf('分享') >= 0;
+            if (!hit) {
+                for (const svg of b.querySelectorAll('svg.ZDI')) {
+                    const cls = svg.getAttribute('class') || '';
+                    if (cls.indexOf('More') >= 0 || cls.indexOf('Ellipsis') >= 0) { hit = true; break; }
+                }
+            }
+            if (!hit) hit = (b.getAttribute('aria-label') || '').indexOf('更多') >= 0;
+            if (hit) b.setAttribute('data-clean-zhihu-actionbtn', '');
+        }
+    }
+
     function filterFeedCard(card) {
         if (card.hasAttribute('data-clean-zhihu-filtered')) return true;
         const title = card.querySelector('.ContentItem-title');
@@ -817,6 +840,7 @@
             for (const card of document.querySelectorAll('.Card.TopstoryItem')) {
                 if (filterFeedCard(card)) continue;
                 processAnswerCard(card);
+                tagActionRowButtons(card);
             }
             fixStuckLazyImages();
         };
